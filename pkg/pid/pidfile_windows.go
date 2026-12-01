@@ -92,3 +92,44 @@ func isPicoclawProcess(pid int) bool {
 	name := strings.ToLower(syscall.UTF16ToString(buf[:size]))
 	return strings.Contains(name, "picoclaw")
 }
+
+// currentBootID returns an identifier that is unique to the current
+// system boot, or an empty string when it is unavailable.
+//
+// Windows has no /proc/sys/kernel/random/boot_id equivalent that is
+// readable without privileges, so this returns an empty string. The PID
+// file then falls back to its modification time for the cross-boot
+// check, exactly like PID files written before the boot ID was
+// introduced.
+func currentBootID() string {
+	return ""
+}
+
+// bootTime returns the wall-clock time of the current boot in Unix
+// seconds, or 0 when it is unavailable.
+//
+// Windows exposes the last boot time through the system event log and
+// WMI, both of which are far more expensive and privileged than a
+// /proc read. The boot ID and the PID file modification time cover the
+// cross-boot case on Windows as well, so this returns 0.
+func bootTime() int64 {
+	return 0
+}
+
+// processStartTicks returns the start time of the given PID in clock
+// ticks since boot. The second return value is false when the process
+// is not visible to this user.
+//
+// Windows has no equivalent of the /proc start time field, so this
+// always reports "not available". The PID file therefore leaves
+// StartTicks at 0 on Windows and the boot-ID / modification-time check
+// carries the cross-boot detection.
+func processStartTicks(pid int) (uint64, bool) {
+	return 0, false
+}
+
+// selfStartTicks returns the start time of the current process in clock
+// ticks since boot, or 0 when it is unavailable.
+func selfStartTicks() uint64 {
+	return 0
+}

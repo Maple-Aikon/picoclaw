@@ -72,12 +72,103 @@ func isProcessRunning(pid int) bool {
 // isPicoclawProcess reads /proc/<pid>/comm to confirm the process name
 // contains "picoclaw". Returns false when the comm file can be read and
 // the name does not match (e.g., PID was reused by an unrelated process).
-// Returns true if /proc/<pid>/comm is unreadable so the call site falls
-// back to trusting the liveness check alone.
+//
+// When the comm file cannot be read the process belongs to a different
+// user and can therefore never be this installation's gateway: a
+// gateway always runs as the user that started it, so its /proc entry
+// is always readable.
+//
+// The previous behavior (report true when the file is unreadable) let
+// a PID file that survived a reboot block startup whenever the kernel
+// had recycled the recorded PID for a process owned by another user.
+// That is exactly what happened on 2026-12-01: the recorded PID 12121
+// had been reused by an unrelated foreign process, /proc/12121 was
+// unreadable because /proc is mounted with hidepid=invisible, and the
+// gateway refused to start with "gateway is already running".
 func isPicoclawProcess(pid int) bool {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
 	if err != nil {
-		return true // cannot verify — trust liveness check
+		return false // not visible to this user, so not our gateway
 	}
 	return strings.Contains(strings.TrimSpace(string(data)), "picoclaw")
+}
+
+// currentBootID returns an identifier that is unique to the current
+// kernel boot, or an empty string when it is unavailable. The value
+// changes on every reboot.
+func currentBootID() string {
+	raw, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+// bootTime returns the wall-clock time of the current boot in Unix
+// seconds, or 0 when it is unavailable.
+func bootTime() int64 {
+	raw, err := os.ReadFile("/proc/stat")
+	if err != nil {
+		return 0
+	}
+	fields := strings.Fields(string(raw))
+	for i, field := range fields {
+		if field != "btime" || i+1 >= len(fields) {
+			continue
+		}
+		var seconds int64
+		for _, r := range fields[i+1] {
+			if r < '0' || r > '9' {
+				return 0
+			}
+			seconds = seconds*10 + int64(r-'0')
+		}
+		return seconds
+	}
+	return 0
+}
+
+// processStartTicks returns the start time of the given PID in clock
+// ticks since boot. The second return value is false when the process
+// is not visible to this user.
+//
+// The start time identifies one specific process incarnation: when a
+// PID is recycled, the new occupant has a different start time, which
+// is what tells a recorded gateway apart from an unrelated process
+// that took over its PID.
+func processStartTicks(pid int) (uint64, bool) {
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return 0, false
+	}
+	// The comm field may contain spaces and parentheses; the state field
+	// is the byte right after the LAST closing parenthesis. Field 22
+	// (starttime) is then the 20th value after it.
+	rparen := strings.LastIndex(string(raw), ")")
+	if rparen < 0 || rparen+2 >= len(raw) {
+		return 0, false
+	}
+	fields := strings.Fields(string(raw)[rparen+2:])
+	const startTimeIndex = 19 // field 22 overall
+	if len(fields) <= startTimeIndex {
+		return 0, false
+	}
+	var ticks uint64
+	for _, r := range fields[startTimeIndex] {
+		if r < '0' || r > '9' {
+			return 0, false
+		}
+		ticks = ticks*10 + uint64(r-'0')
+	}
+	return ticks, true
+}
+
+// selfStartTicks returns the start time of the current process in clock
+// ticks since boot, or 0 when it is unavailable.
+func selfStartTicks() uint64 {
+	ticks, ok := processStartTicks(os.Getpid())
+	if !ok {
+		return 0
+	}
+	return ticks
 }

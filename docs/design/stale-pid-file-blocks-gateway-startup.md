@@ -1374,3 +1374,130 @@ version string.
 2. `python3 -m py_compile` failed with `PermissionError` on
    `/tmp/__pycache__/…pyc` because that cache directory belongs to another uid.
    Replaced with a compile check that writes no bytecode.
+
+## 16. Second incident — same symptom, different root cause (2026-12-01)
+
+### 16.1 The symptom recurred
+
+On 2026-12-01 the gateway again refused to start:
+
+```
+2026-12-01T05:15:43+07:00 INF  pid     pidfile.go:85  found pid file (PID: 12121, version: v0.3.2-maple.20260719.23fa91a7-261-g35586423)
+2026-12-01T05:15:43+07:00 WRN  gateway gateway.go:176 write pid file failed: gateway is already running (PID: 12121, ...)
+2026-12-01T05:15:43+07:00 ERR  gateway gateway.go:140 Gateway startup failed error="singleton check failed: gateway is already running (PID: 12121, ...)"
+```
+
+The zombie fix from 2026-11-24 (`c312f134`, section 14) was already deployed and
+was present in the running binary — so the first hypothesis ("the fix was
+reverted") was wrong.
+
+### 16.2 Measured facts
+
+| Fact | Value | Source |
+|---|---|---|
+| Machine boot time | 2026-12-01 05:00:11 | `/proc/stat` `btime 1796076011` |
+| PID file content at 05:15:43 | `pid=12121`, written by the **pre-reboot** gateway | pid file mtime / ps snapshot from 2026-11-28T08:22:11 |
+| PID 12121 at 05:15:43 | alive, but owned by **another UID** | `kill(12121,0)` → `EPERM` |
+| `/proc/12121/{comm,stat,cmdline}` | **unreadable** | host mounts `/proc` with `hidepid=invisible` |
+| `/proc` mount | `proc /proc proc rw,relatime,gid=3009,hidepid=invisible` | `/proc/mounts` |
+| Hidden-but-live PIDs on the host | 6409 | `kill(pid,0)` succeeds while `glob('/proc/[0-9]*')` does not list it |
+| Hidden PIDs in the 11000–14000 band | 193 | same probe |
+| pmc daemon | **dead** (`daemon.pid` 28814 from 2026-05-16) | `pmc daemon status` → pid `n/a`, uptime `none` |
+| Gateway downtime | 05:16 → 08:32 (**3h16m**) | no `gateway.log` rows between those times |
+
+### 16.3 Root cause — three fail-open layers stacked
+
+The zombie fix added a `pidZombie` state, but it did not touch the two
+remaining "cannot verify ⇒ assume the worst" branches. With a PID that the
+kernel had **recycled** for a foreign process (not a zombie), all three
+layers fired in the wrong direction:
+
+1. `processLiveness()` — `signal(0)` returns `EPERM` for a process owned by
+   another user, and the code maps `EPERM` → `pidAlive`
+   (`pidfile_unix.go`, EPERM branch).
+2. `isZombie()` — cannot read `/proc/<pid>/stat` for a foreign process, so it
+   returns `false` ("not a zombie").
+3. `isPicoclawProcess()` — cannot read `/proc/<pid>/comm`, and the code
+   returned **`true`** ("cannot verify — trust liveness check").
+
+Result: `pidAlive` + `isPicoclaw == true` → `WritePidFile` returns
+`gateway is already running` → the gateway exits.
+
+The failure chain that produced it:
+
+1. The gateway from before the reboot was killed (SIGKILL ⇒ the deferred
+   `pid.RemovePidFile` never ran), leaving `.picoclaw.pid` pointing at PID
+   12121.
+2. The machine rebooted at 05:00.
+3. The kernel recycled PID 12121 for an unrelated process owned by another
+   UID.
+4. At 05:12:41 the XFCE autostart ran `ai_suite_start.sh` → `pmc import
+   ai_suite.hcl` → started `picoclaw` at 05:15:43 → singleton check failed.
+5. The pmc daemon was dead, so nothing restarted the gateway. It only came
+   back when a `pmc process started (id=8)` event was issued at 08:32:37.
+
+### 16.4 Why the previous fix could not catch it
+
+`c312f134` distinguishes *zombie* from *alive*. A recycled PID belonging to
+another user is neither: it is alive, but it is not the gateway. The
+discriminator the old fix relied on never became true, so the fix was simply
+not exercised. This was a **remaining gap**, not a regression.
+
+### 16.5 The change
+
+`pkg/pid` now identifies the recorded process instead of guessing from a
+liveness bit:
+
+- `PidFileData` gains `BootID` (`/proc/sys/kernel/random/boot_id`) and
+  `StartTicks` (field 22 of `/proc/<pid>/stat`, the process start time in
+  ticks since boot).
+- `classifyRecordedProcess()` replaces the inline switch. It reports
+  *live* **only** when the recorded process is positively identified as the
+  very incarnation that wrote the file:
+  1. PID 1 → stale (container leftover).
+  2. dead or zombie → stale.
+  3. `BootID` differs from the current boot → stale (the file predates the
+     reboot). Files written before `BootID` existed fall back to comparing
+     the file's modification time against the boot time (`btime`).
+  4. `StartTicks` differs from the live process → stale (the PID was
+     recycled).
+  5. the process is not visible to this user → stale. A gateway always runs
+     as the user that started it, so its `/proc` entry is always readable.
+  6. the process is not named `picoclaw` → stale.
+  7. otherwise → **live**, and startup is refused.
+- `isPicoclawProcess()` changed from fail-open to fail-closed: an unreadable
+  `/proc/<pid>/comm` now means "not our gateway" rather than "assume it is".
+
+### 16.6 Why fail-closed is safe here
+
+The gateway binds its port **before** the PID file is written
+(`pkg/gateway/gateway.go`: `openGatewayListeners()` then `WritePidFile()`),
+and `pkg/netbind` does not set `SO_REUSEPORT`. A successful bind therefore
+proves that no other gateway holds that port, so the PID file is advisory at
+that point. Reporting a stale PID file is safe; blocking a legitimate start
+is not.
+
+The negative control `TestWritePidFileLiveInstanceStillBlocked` (a live
+process named `picoclaw` must still block a second instance) is retained and
+passes, and `TestClassifyRecordedProcessLiveIsLive` adds the same guarantee
+at the level of the new classifier.
+
+### 16.7 Verification
+
+- `go test ./pkg/pid/ -count=1` → **32 passed**, 0 failed, 0 skipped
+  (23 pre-existing + 9 new).
+- `go test -tags goolm,stdjson ./pkg/pid/` → passed (the tag set CI uses).
+- `go test ./pkg/gateway/` → passed.
+- `go test ./web/backend/api/` → passed.
+- `go build ./cmd/picoclaw` → succeeded.
+- `GOOS=windows GOARCH=amd64 go build ./pkg/pid/` and
+  `GOOS=darwin GOARCH=arm64 go build ./pkg/pid/` → succeeded (no-op stubs).
+- `gofmt -l ./pkg ./cmd ./web` → clean.
+- `go vet ./pkg/pid/` → clean.
+- `golangci-lint run ./pkg/pid/...` → **0 issues**.
+
+### 16.8 Not yet done
+
+The change is **not deployed**: the binary on disk still predates it. A
+restart is required for the fix to take effect, and the restart has not been
+performed.

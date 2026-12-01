@@ -26,6 +26,25 @@ type PidFileData struct {
 	Version string `json:"version"`
 	Port    int    `json:"port"`
 	Host    string `json:"host"`
+
+	// BootID identifies the kernel boot in which the recorded process
+	// was started. It changes on every reboot, so a PID file whose
+	// BootID differs from the current one was written before the last
+	// reboot and therefore cannot refer to a live process.
+	//
+	// Empty for PID files written by older versions, and for platforms
+	// where the boot ID is unavailable.
+	BootID string `json:"boot_id,omitempty"`
+
+	// StartTicks is the start time of the recorded process in clock
+	// ticks since boot. Together with BootID it identifies one specific
+	// process incarnation: when the PID is later reused, the start time
+	// changes, which lets the recorded gateway be told apart from the
+	// unrelated process that took over its PID.
+	//
+	// Zero for PID files written by older versions, and for platforms
+	// where the start time is unavailable.
+	StartTicks uint64 `json:"start_ticks,omitempty"`
 }
 
 var pidMu sync.Mutex
@@ -70,6 +89,118 @@ func generateToken() string {
 	return hex.EncodeToString(b)
 }
 
+// recordedProcessState describes what the PID recorded in a PID file
+// refers to.
+type recordedProcessState int
+
+const (
+	// recordedProcessStale means the recorded PID cannot be a live
+	// gateway of this installation, so the PID file may be removed.
+	recordedProcessStale recordedProcessState = iota
+	// recordedProcessLive means the recorded PID is a live picoclaw
+	// process and startup must be refused.
+	recordedProcessLive
+)
+
+// classifyRecordedProcess decides whether the PID recorded in the PID
+// file still refers to a live picoclaw gateway of this installation.
+//
+// It reports recordedProcessLive only when the recorded process is
+// positively identified as the very process incarnation that wrote the
+// file. Everything that cannot be positively confirmed is reported as
+// stale, because the gateway binds its port BEFORE this check runs
+// (see pkg/gateway/gateway.go) and the OS therefore already guarantees
+// that no second gateway can serve the same port.
+//
+// The checks, in order:
+//
+//  1. PID 1 is always stale (a container leftover on a shared volume).
+//  2. A dead or zombie process is stale. A zombie has already exited
+//     but still occupies its PID slot and still answers signal(0).
+//  3. A PID file written before the current boot is stale: the
+//     recorded process cannot have survived the reboot. The boot ID
+//     detects this for files written by current versions; for older
+//     files that carry no boot ID the file's modification time is
+//     compared against the boot time instead.
+//  4. A PID whose start time differs from the recorded one was
+//     recycled by an unrelated process and is therefore stale.
+//  5. A process whose /proc entry cannot be read belongs to another
+//     user and can never be this installation's gateway, so it is
+//     stale. A gateway of this installation always runs as the same
+//     user, so its /proc entry is always readable.
+//  6. A process that is not named picoclaw is stale.
+//
+// See docs/design/stale-pid-file-blocks-gateway-startup.md.
+func classifyRecordedProcess(pidPath string, data *PidFileData) (recordedProcessState, string) {
+	if data == nil || data.PID <= 0 {
+		return recordedProcessStale, "pid file holds no usable PID"
+	}
+
+	// PID 1 is typically init/systemd on the host or the entrypoint
+	// inside a container. When a container stops and leaves behind a
+	// PID file on a shared volume, the host's PID 1 (init) would pass
+	// the liveness check and block new gateway starts.
+	if data.PID == 1 && os.Getpid() != 1 {
+		return recordedProcessStale, "PID 1 is always treated as stale"
+	}
+
+	switch processLiveness(data.PID) {
+	case pidDead:
+		return recordedProcessStale, "process not running"
+	case pidZombie:
+		return recordedProcessStale, "process is a zombie (already exited, not reaped)"
+	}
+
+	// A PID file written before the current boot cannot refer to a
+	// process that still exists: the recorded process died with the
+	// previous kernel session, and the PID has most likely been
+	// recycled by an unrelated process since.
+	if data.BootID != "" {
+		if current := currentBootID(); current != "" && current != data.BootID {
+			return recordedProcessStale, "pid file was written in a previous boot"
+		}
+	} else if filePredatesBoot(pidPath) {
+		return recordedProcessStale, "pid file was written in a previous boot"
+	}
+
+	// The recorded start time pins the PID to one specific process
+	// incarnation. If it differs, the PID has been recycled.
+	if data.StartTicks != 0 {
+		ticks, ok := processStartTicks(data.PID)
+		if !ok {
+			return recordedProcessStale, "process is not visible to this user"
+		}
+		if ticks != data.StartTicks {
+			return recordedProcessStale, "PID was recycled by another process"
+		}
+	}
+
+	if !isPicoclawProcess(data.PID) {
+		return recordedProcessStale, "process is not picoclaw"
+	}
+
+	return recordedProcessLive, ""
+}
+
+// filePredatesBoot reports whether the PID file was last modified
+// before the current boot started. It is only consulted for PID files
+// written by versions that did not record a boot ID.
+//
+// A one-minute tolerance absorbs clock adjustments made right after
+// boot; anything older than that is unambiguously from a previous boot.
+func filePredatesBoot(pidPath string) bool {
+	bt := bootTime()
+	if bt == 0 {
+		return false
+	}
+	info, err := os.Stat(pidPath)
+	if err != nil {
+		return false
+	}
+	const toleranceSeconds = 60
+	return info.ModTime().Unix() < bt-toleranceSeconds
+}
+
 // WritePidFile creates (or overwrites) the PID file atomically.
 // It returns an error if another gateway instance appears to be running
 // (a valid PID file exists with a live process).
@@ -83,51 +214,25 @@ func WritePidFile(homePath, host string, port int) (*PidFileData, error) {
 	if data, err := readPidFileUnlocked(pidPath); err == nil {
 		if os.Getpid() != data.PID {
 			logger.Infof("found pid file (PID: %d, version: %s)", data.PID, data.Version)
-			// PID 1 is typically init/systemd on the host or the entrypoint
-			// inside a container. When a container stops and leaves behind a
-			// PID file on a shared volume, the host's PID 1 (init) would
-			// pass the liveness check, blocking new gateway starts.
-			// Treat recorded PID 1 as always stale.
-			//
-			// A zombie is also stale: it has already exited, but its PID
-			// slot is still occupied because its parent has not reaped it
-			// yet. Such a process still answers signal(0) and still keeps
-			// its "picoclaw" comm name, so without this check it would be
-			// mistaken for a live gateway and block startup.
-			// See docs/design/stale-pid-file-blocks-gateway-startup.md.
-			//
-			// The liveness probe reads /proc/<pid>/stat, so it is done
-			// once and reused for every branch below.
-			liveness := pidDead
-			if data.PID != 1 {
-				liveness = processLiveness(data.PID)
+			state, reason := classifyRecordedProcess(pidPath, data)
+			if state == recordedProcessLive {
+				return nil, fmt.Errorf("gateway is already running (PID: %d, version: %s)", data.PID, data.Version)
 			}
-			switch {
-			case data.PID == 1:
-				logger.Warnf("found pid file (PID: 1) which is always treated as stale")
-			case liveness == pidZombie:
-				logger.Warnf("found pid file (PID: %d) but process is a zombie (already exited, not reaped)", data.PID)
-			case liveness == pidAlive:
-				// Verify the process is actually a picoclaw instance.
-				// If the PID was reused by an unrelated process
-				// (e.g. systemd-resolved after a kill -9), treat
-				// the PID file as stale and proceed with startup.
-				if isPicoclawProcess(data.PID) {
-					return nil, fmt.Errorf("gateway is already running (PID: %d, version: %s)", data.PID, data.Version)
-				}
-				logger.Warnf("found pid file (PID: %d) but process is not picoclaw", data.PID)
-			}
-			logger.Warnf("not running (PID: %d) so will remove the pid file: %s", data.PID, pidPath)
+			logger.Warnf("found pid file (PID: %d) is stale (%s) so will remove the pid file: %s",
+				data.PID, reason, pidPath)
 		}
-		// Stale PID file; process no longer exists → clean up.
+		// Stale PID file; the recorded process cannot be a live gateway
+		// of this installation → clean up.
 		os.Remove(pidPath)
 	}
 
 	data := &PidFileData{
-		PID:     os.Getpid(),
-		Version: config.GetVersion(),
-		Port:    port,
-		Host:    host,
+		PID:        os.Getpid(),
+		Version:    config.GetVersion(),
+		Port:       port,
+		Host:       host,
+		BootID:     currentBootID(),
+		StartTicks: selfStartTicks(),
 	}
 
 	token := generateToken()
