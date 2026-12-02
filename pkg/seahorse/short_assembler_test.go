@@ -185,11 +185,22 @@ func TestAssemblerBudgetPreservesLatestToolTurnWhenItExceedsBudget(t *testing.T)
 			ToolCallID: "tc_1",
 		},
 	}, 5)
+	// PR1 — the tool result must be genuinely LARGE.
+	//
+	// The token count of a message that has parts is now recomputed from
+	// the rehydrated form (see AddMessageWithPartsAndReasoning), so the
+	// count the caller passes in is ignored for these messages. The
+	// previous fixture asked for 200 tokens on a 22-character body, which
+	// used to be taken at face value and is now correctly measured as
+	// ~19 tokens — the fixture no longer produced an over-budget tail.
+	//
+	// The body below is sized so the stored count really does exceed the
+	// 210-token budget, which is the situation this test is about.
 	toolResultMsg, _ := s.AddMessageWithParts(ctx, convID, "tool", []MessagePart{
 		{
 			Type:       "tool_result",
 			ToolCallID: "tc_1",
-			Text:       "very large tool output",
+			Text:       strings.Repeat("very large tool output line\n", 40),
 		},
 	}, 200)
 	finalAssistantMsg, _ := s.AddMessage(ctx, convID, "assistant", "done", 5)

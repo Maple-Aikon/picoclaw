@@ -100,6 +100,11 @@ func TestTruncateSummaryIncludesParts(t *testing.T) {
 // =============================================================================
 // Bug 2: SearchMessages cannot find Part-based messages
 // - FTS5 indexes empty content, LIKE queries empty content
+//
+// PR1 — the search now has a SECOND route: the raw tool arguments live in
+// `message_parts.arguments`, and message_parts_fts indexes them. The tool
+// RESULT keeps working through the old route, because the result text is
+// part of the rendered content.
 // =============================================================================
 
 func TestSearchMessagesFindsPartBasedMessages(t *testing.T) {
@@ -112,13 +117,18 @@ func TestSearchMessagesFindsPartBasedMessages(t *testing.T) {
 	// Add a plain message (searchable)
 	s.AddMessage(ctx, convID, "user", "list the files please", 5)
 
-	// Add a Part-based message (tool_use) — currently NOT searchable
+	// Add a Part-based message (tool_use) — searchable through the
+	// message_parts_fts index, since the arguments are not in the content.
 	parts := []MessagePart{
 		{Type: "tool_use", Name: "bash", Arguments: `{"command":"grep -r TODO ."}`, ToolCallID: "call_1"},
 	}
-	s.AddMessageWithParts(ctx, convID, "assistant", parts, 10)
+	toolUseMsg, err := s.AddMessageWithParts(ctx, convID, "assistant", parts, 10)
+	if err != nil {
+		t.Fatalf("AddMessageWithParts: %v", err)
+	}
 
-	// Add a Part-based message (tool_result) — currently NOT searchable
+	// Add a Part-based message (tool_result) — searchable through the
+	// rendered content, which carries the result text.
 	resultParts := []MessagePart{
 		{Type: "tool_result", Text: "main.go:42: TODO fix this bug", ToolCallID: "call_1"},
 	}
@@ -140,5 +150,27 @@ func TestSearchMessagesFindsPartBasedMessages(t *testing.T) {
 	}
 	if len(results2) == 0 {
 		t.Error("SearchMessages: 'TODO fix' not found — tool_result messages are invisible to search")
+	}
+
+	// PR1 — the tool_use message is found through the ARGUMENT index, not
+	// through its content. The content no longer carries the arguments, so
+	// a search that still worked would have to be reading the parts.
+	stored, err := s.GetMessageByID(ctx, toolUseMsg.ID)
+	if err != nil {
+		t.Fatalf("GetMessageByID: %v", err)
+	}
+	if contains(stored.Content, "grep -r TODO") {
+		t.Errorf("messages.content still carries the raw arguments:\n%s", stored.Content)
+	}
+
+	found := false
+	for _, r := range results {
+		if r.MessageID == toolUseMsg.ID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("SearchMessages: the tool_use message was not found by its argument; results: %+v", results)
 	}
 }

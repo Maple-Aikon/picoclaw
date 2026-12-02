@@ -289,7 +289,10 @@ func (e *Engine) Ingest(ctx context.Context, sessionKey string, messages []Messa
 		if err != nil {
 			return nil, fmt.Errorf("add message: %w", err)
 		}
-		totalTokens += msg.TokenCount
+		// PR1 — the store recomputes the token count of a message that has
+		// parts (from the rehydrated form), so the total must be summed
+		// from the STORED count, not from the count the caller estimated.
+		totalTokens += added.TokenCount
 		msgIDs = append(msgIDs, added.ID)
 	}
 

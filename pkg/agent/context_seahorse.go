@@ -452,6 +452,26 @@ func providerToSeahorseMessage(msg protocoltypes.Message) seahorse.Message {
 		result.CreatedAt = truncated
 	}
 
+	// PR1 — keep the LLM narrative as a text part.
+	//
+	// An assistant message that has BOTH a narrative and tool calls used to
+	// lose the narrative: the content was stored, but the parts (which are
+	// what the storage layer renders) only carried tool_use / tool_result /
+	// media, so the readable text never mentioned WHY the model called the
+	// tool.
+	//
+	// The narrative is prepended so the order stays narration-before-action,
+	// which is what the summarizer reads.
+	//
+	// The `len(msg.ToolCalls) > 0` condition is deliberate: an assistant
+	// message with text only already travels down the AddMessageWithReasoning
+	// path, where the content is stored verbatim.
+	if msg.Content != "" && len(msg.ToolCalls) > 0 {
+		result.Parts = append([]seahorse.MessagePart{
+			{Type: "text", Text: msg.Content},
+		}, result.Parts...)
+	}
+
 	// Convert ToolCalls → MessageParts
 	for _, tc := range msg.ToolCalls {
 		part := seahorse.MessagePart{

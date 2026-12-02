@@ -803,8 +803,18 @@ func formatMessagesForSummary(messages []Message) string {
 	for _, m := range messages {
 		ts := m.CreatedAt.Format("2006-01-02 15:04 MST")
 		content := m.Content
-		if content == "" && len(m.Parts) > 0 {
-			content = partsToReadableContent(m.Parts)
+		// PR1 — site 2 (summary source prompt).
+		//
+		// The parts are rendered with partsToSummarySource, NOT with
+		// partsToReadableContent: the summarizer is a text model with no
+		// structured tool_calls channel, so it can only learn the tool
+		// arguments from this text.
+		//
+		// The old condition (`m.Content == ""`) is gone on purpose: after
+		// PR1 the content of a message with parts is never empty, so that
+		// branch would never run and the arguments would be lost.
+		if len(m.Parts) > 0 {
+			content = partsToSummarySource(m.Parts)
 		}
 		result += fmt.Sprintf("[%s]\n%s\n\n", ts, content)
 	}
@@ -905,8 +915,13 @@ func truncateSummary(messages []Message) string {
 	content := ""
 	for _, m := range messages {
 		c := m.Content
-		if c == "" && len(m.Parts) > 0 {
-			c = partsToReadableContent(m.Parts)
+		// PR1 — site 3 (deterministic truncation fallback).
+		//
+		// Same contract as site 2: this is the last thing that survives
+		// when the summarizer LLM fails, so the tool arguments must still
+		// be in it.
+		if len(m.Parts) > 0 {
+			c = partsToSummarySource(m.Parts)
 		}
 		content += c + "\n"
 	}

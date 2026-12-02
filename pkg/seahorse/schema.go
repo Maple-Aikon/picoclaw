@@ -19,6 +19,21 @@ const (
 		content,
 		tokenize="trigram"
 	)`
+	// sqlCreateMessagePartsFTS indexes the RAW tool-call arguments of every
+	// message part.
+	//
+	// PR1 (decision (iii)): tool arguments are removed from
+	// `messages.content` (the provider-facing text), so the only place a
+	// full-text search can still find them is `message_parts.arguments`.
+	// This virtual table is that index.
+	//
+	// The FTS rowid IS `message_parts.part_id`, so a part can be re-indexed
+	// or removed without a second key column. The triggers in runSchema keep
+	// it in sync.
+	sqlCreateMessagePartsFTS = `CREATE VIRTUAL TABLE IF NOT EXISTS message_parts_fts USING fts5(
+		arguments,
+		tokenize="trigram"
+	)`
 	sqlCheckFTS5Available    = `CREATE VIRTUAL TABLE IF NOT EXISTS _fts5_check USING fts5(content)`
 	sqlCheckTrigramAvailable = `CREATE VIRTUAL TABLE IF NOT EXISTS _trigram_check USING fts5(content, tokenize="trigram")`
 	sqlDropFTS5Check         = `DROP TABLE IF EXISTS _fts5_check`
@@ -111,6 +126,10 @@ func runSchema(db *sql.DB) error {
 		// FTS5 virtual table for message search with trigram tokenizer
 		sqlCreateMessagesFTS,
 
+		// PR1 — FTS5 index over the RAW tool-call arguments of message parts.
+		// Rowid == message_parts.part_id.
+		sqlCreateMessagePartsFTS,
+
 		// Indexes for common query patterns
 		`CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(conversation_id, created_at)`,
@@ -128,6 +147,9 @@ func runSchema(db *sql.DB) error {
 		`DROP TRIGGER IF EXISTS messages_ai`,
 		`DROP TRIGGER IF EXISTS messages_ad`,
 		`DROP TRIGGER IF EXISTS messages_au`,
+		`DROP TRIGGER IF EXISTS message_parts_ai`,
+		`DROP TRIGGER IF EXISTS message_parts_ad`,
+		`DROP TRIGGER IF EXISTS message_parts_au`,
 
 		// FTS5 triggers to keep summaries_fts in sync with summaries table
 		`CREATE TRIGGER summaries_ai AFTER INSERT ON summaries BEGIN
@@ -152,6 +174,34 @@ func runSchema(db *sql.DB) error {
 			DELETE FROM messages_fts WHERE message_id = old.message_id;
 			INSERT INTO messages_fts (message_id, content) VALUES (new.message_id, new.content);
 		END`,
+
+		// PR1 — FTS5 triggers to keep message_parts_fts in sync with message_parts.
+		//
+		// The FTS rowid IS message_parts.part_id, so the delete side is a
+		// rowid delete and the insert side names the rowid explicitly.
+		//
+		// Rows whose `arguments` is NULL or empty are NOT indexed: an empty
+		// FTS document would otherwise occupy a rowid and be matched by
+		// `MATCH ''`-style queries.
+		//
+		// OR IGNORE / OR REPLACE rather than plain INSERT: the same part_id
+		// may already be present when a trigger body is re-created on an
+		// existing database, and a plain INSERT would fail with a
+		// constraint error and abort the surrounding transaction.
+		`CREATE TRIGGER message_parts_ai AFTER INSERT ON message_parts BEGIN
+			INSERT OR REPLACE INTO message_parts_fts (rowid, arguments)
+				SELECT new.part_id, new.arguments
+				WHERE new.arguments IS NOT NULL AND new.arguments <> '';
+		END`,
+		`CREATE TRIGGER message_parts_ad AFTER DELETE ON message_parts BEGIN
+			DELETE FROM message_parts_fts WHERE rowid = old.part_id;
+		END`,
+		`CREATE TRIGGER message_parts_au AFTER UPDATE ON message_parts BEGIN
+			DELETE FROM message_parts_fts WHERE rowid = old.part_id;
+			INSERT OR REPLACE INTO message_parts_fts (rowid, arguments)
+				SELECT new.part_id, new.arguments
+				WHERE new.arguments IS NOT NULL AND new.arguments <> '';
+		END`,
 	}
 
 	for _, s := range stmts {
@@ -165,6 +215,39 @@ func runSchema(db *sql.DB) error {
 	}
 	if err := ensureMessagesModelNameColumn(db); err != nil {
 		return err
+	}
+	if err := populateMessagePartsFTS(db); err != nil {
+		return err
+	}
+	return nil
+}
+
+// populateMessagePartsFTS indexes the tool arguments of parts that were
+// written BEFORE the message_parts_fts table existed.
+//
+// This is an INDEX BUILD, not a data backfill: `messages` and `message_parts`
+// are never written to. The rows that predate PR1 still carry their raw tool
+// arguments in `message_parts.arguments`, and that is the only place a
+// full-text search can find them once the arguments are removed from
+// `messages.content` (decision (iii)).
+//
+// The statement is idempotent and incremental: a part whose rowid is already
+// present in the FTS table is skipped, so a normal startup does no work once
+// the index is populated.
+func populateMessagePartsFTS(db *sql.DB) error {
+	res, err := db.Exec(`INSERT OR REPLACE INTO message_parts_fts (rowid, arguments)
+		SELECT p.part_id, p.arguments
+		FROM message_parts p
+		WHERE p.arguments IS NOT NULL
+		  AND p.arguments <> ''
+		  AND p.part_id NOT IN (SELECT rowid FROM message_parts_fts)`)
+	if err != nil {
+		return fmt.Errorf("populate message_parts_fts: %w", err)
+	}
+	if affected, aErr := res.RowsAffected(); aErr == nil && affected > 0 {
+		logger.InfoCF("seahorse", "indexed message part arguments", map[string]any{
+			"rows": affected,
+		})
 	}
 	return nil
 }

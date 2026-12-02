@@ -3,6 +3,7 @@ package seahorse
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -212,9 +213,102 @@ func (s *Store) AddMessageWithReasoning(
 	}, nil
 }
 
-// partsToReadableContent derives a readable text summary from message parts using
-// neutral narrative formatting that avoids prompting/priming the LLM with raw tool syntax.
+// intentFieldName is the wire name of the tool-call grounding argument.
+//
+// It mirrors tools.IntentFieldName (pkg/tools/intent.go). The storage layer
+// keeps its own copy so pkg/seahorse does not depend on the tool registry
+// for a string constant.
+const intentFieldName = "intent"
+
+// maxIntentLineLength caps the `Intent:` line written into messages.content.
+//
+// It matches tools.DefaultIntentMaxLength. The cap is applied again here
+// because the stored arguments are the raw model output.
+const maxIntentLineLength = 240
+
+// extractIntent pulls the `intent` grounding argument out of a tool call's
+// raw JSON arguments.
+//
+// It returns "" when the arguments are absent, are not valid JSON, or carry
+// no `intent` field. The value is normalised to a single line and capped,
+// because it is written into messages.content, which is rendered line by line.
+func extractIntent(arguments string) string {
+	if arguments == "" {
+		return ""
+	}
+	var probe struct {
+		Intent string `json:"intent"`
+	}
+	if err := json.Unmarshal([]byte(arguments), &probe); err != nil {
+		return ""
+	}
+	intent := strings.Join(strings.Fields(probe.Intent), " ")
+	if intent == "" {
+		return ""
+	}
+	runes := []rune(intent)
+	if len(runes) > maxIntentLineLength {
+		intent = string(runes[:maxIntentLineLength])
+	}
+	return intent
+}
+
+// partsToReadableContent derives the provider-facing text of a message from
+// its parts.
+//
+// PR1 — this is render SITE 1 of the three render sites. The text it
+// produces is BOTH the assistant message body the provider receives AND the
+// body that messages_fts indexes.
+//
+// Raw tool arguments are deliberately NOT included. They reach the provider
+// through the structured tool_calls channel (seahorseToProviderMessages), and
+// they are indexed separately by message_parts_fts, so putting them here as
+// well would send every argument to the model twice.
+//
+// The grounding rationale survives as a short `Intent:` line, which is the
+// point of the `intent` field: the model can still read WHY it called the
+// tool, without re-sending the payload.
+//
+// The contract is deliberately DIFFERENT from partsToSummarySource. The two
+// must never be merged: the summarizer is a text model with no tool_calls
+// channel, so it needs the arguments.
 func partsToReadableContent(parts []MessagePart) string {
+	var b strings.Builder
+	for i, p := range parts {
+		if i > 0 {
+			b.WriteString("\n")
+		}
+		switch p.Type {
+		case "text":
+			b.WriteString(p.Text)
+		case "tool_use":
+			fmt.Fprintf(&b, "⚙️ Action: called tool %q", p.Name)
+			if intent := extractIntent(p.Arguments); intent != "" {
+				fmt.Fprintf(&b, "\nIntent: %s", intent)
+			}
+		case "tool_result":
+			fmt.Fprintf(&b, "↳ Result: %s", p.Text)
+		case "media":
+			fmt.Fprintf(&b, "📎 Media: %s (%s)", p.MediaURI, p.MimeType)
+		default:
+			if p.Text != "" {
+				b.WriteString(p.Text)
+			}
+		}
+	}
+	return b.String()
+}
+
+// partsToSummarySource renders message parts for the compaction summarizer.
+//
+// PR1 — this is render SITES 2 and 3 (the summary source prompt and the
+// deterministic truncation fallback).
+//
+// The contract is the OPPOSITE of partsToReadableContent: the raw tool
+// arguments ARE included, because the summarizer is a text model. It has no
+// structured tool_calls channel to read them from, so a summary that omits
+// them loses exactly the technical detail the summary exists to preserve.
+func partsToSummarySource(parts []MessagePart) string {
 	var b strings.Builder
 	for i, p := range parts {
 		if i > 0 {
@@ -278,6 +372,28 @@ func (s *Store) AddMessageWithPartsAndReasoning(
 	// Derive readable content from Parts for FTS5 indexing and summary formatting
 	readableContent := partsToReadableContent(parts)
 
+	// PR1 — recompute the token count for NEW rows.
+	//
+	// The count the caller passes was estimated from the PROVIDER message:
+	// its Content was the narrative and its ToolCalls carried the arguments.
+	//
+	// What the provider actually receives after a round-trip is different:
+	// the content is the rendered form (narrative + action headers, no raw
+	// arguments) and the arguments travel in the structured tool_calls
+	// channel. So the stored count must be computed from the REHYDRATED
+	// form, otherwise the assembler keeps budgeting for a message that is
+	// larger than the one it will send.
+	//
+	// Scope: NEW rows only. Historical rows keep the count they were
+	// written with; PR1 does not backfill them.
+	storedTokenCount := EstimateMessageTokens(Message{
+		Role:             role,
+		Content:          readableContent,
+		ModelName:        modelName,
+		ReasoningContent: reasoningContent,
+		Parts:            parts,
+	})
+
 	result, err := tx.ExecContext(
 		ctx,
 		"INSERT INTO messages (conversation_id, role, content, model_name, reasoning_content, token_count, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -286,7 +402,7 @@ func (s *Store) AddMessageWithPartsAndReasoning(
 		readableContent,
 		modelName,
 		reasoningContent,
-		tokenCount,
+		storedTokenCount,
 		formatSQLiteTime(storedCreatedAt),
 	)
 	if err != nil {
@@ -327,7 +443,7 @@ func (s *Store) AddMessageWithPartsAndReasoning(
 		Role:             role,
 		ModelName:        modelName,
 		ReasoningContent: reasoningContent,
-		TokenCount:       tokenCount,
+		TokenCount:       storedTokenCount,
 		CreatedAt:        storedCreatedAt,
 		Parts:            make([]MessagePart, len(parts)),
 	}
@@ -1530,47 +1646,99 @@ func (s *Store) searchMessagesFTS(ctx context.Context, input SearchInput) ([]Sea
 		return nil, nil
 	}
 
-	// Build WHERE clause for filters (used in both count and data queries)
-	whereClauses := []string{"messages_fts MATCH ?"}
+	// PR1 — the search spans TWO indexes.
+	//
+	// messages_fts holds the provider-facing text of a message. Since PR1
+	// that text no longer contains the raw tool arguments.
+	//
+	// message_parts_fts holds the RAW tool-call arguments of every message
+	// part. This is the only place a search can still find them.
+	//
+	// Both branches are merged per message: a message that matches in both
+	// indexes is ONE result, ranked by its better score.
+	//
+	// The filter clauses reference `m` (the messages table), which is
+	// joined OUTSIDE the union so the filters stay identical for both
+	// branches.
+	matchClause := "messages_fts MATCH ?"
 	args := []any{sanitized}
 
 	if input.ConversationID > 0 && !input.AllConversations {
-		whereClauses = append(whereClauses, "m.conversation_id = ?")
+		matchClause += " AND m.conversation_id = ?"
 		args = append(args, input.ConversationID)
 	}
 
 	if input.Role != "" {
-		whereClauses = append(whereClauses, "m.role = ?")
+		matchClause += " AND m.role = ?"
 		args = append(args, input.Role)
 	}
 
 	if input.Since != nil {
-		whereClauses = append(whereClauses, "m.created_at >= ?")
+		matchClause += " AND m.created_at >= ?"
 		args = append(args, input.Since.Format("2006-01-02 15:04:05"))
 	}
+
 	if input.Before != nil {
-		whereClauses = append(whereClauses, "m.created_at < ?")
+		matchClause += " AND m.created_at < ?"
 		args = append(args, input.Before.Format("2006-01-02 15:04:05"))
 	}
 
-	whereStr := strings.Join(whereClauses, " AND ")
+	// The two branches of the union.
+	//
+	//   branch 1: the message text itself
+	//   branch 2: the raw arguments of one of its parts
+	//
+	// branch 2 joins message_parts on part_id = the FTS rowid, so the
+	// message_id of the owning message is recovered from the index.
+	partsMatchClause := "message_parts_fts MATCH ?"
+	partsArgs := []any{sanitized}
+	if input.ConversationID > 0 && !input.AllConversations {
+		partsMatchClause += " AND m.conversation_id = ?"
+		partsArgs = append(partsArgs, input.ConversationID)
+	}
+	if input.Role != "" {
+		partsMatchClause += " AND m.role = ?"
+		partsArgs = append(partsArgs, input.Role)
+	}
+	if input.Since != nil {
+		partsMatchClause += " AND m.created_at >= ?"
+		partsArgs = append(partsArgs, input.Since.Format("2006-01-02 15:04:05"))
+	}
+	if input.Before != nil {
+		partsMatchClause += " AND m.created_at < ?"
+		partsArgs = append(partsArgs, input.Before.Format("2006-01-02 15:04:05"))
+	}
+
+	unionSQL := `SELECT f.message_id AS message_id, bm25(messages_fts) AS rank
+			FROM messages_fts f
+			JOIN messages m ON m.message_id = f.message_id
+			WHERE ` + matchClause + `
+			UNION ALL
+			SELECT p.message_id AS message_id, bm25(message_parts_fts) AS rank
+			FROM message_parts_fts f
+			JOIN message_parts p ON p.part_id = f.rowid
+			JOIN messages m ON m.message_id = p.message_id
+			WHERE ` + partsMatchClause
 
 	// First, get total count (bm25 conflicts with window functions in FTS5)
-	countQuery := `SELECT COUNT(*) FROM messages_fts f
-		JOIN messages m ON f.message_id = m.message_id
-		WHERE ` + whereStr
+	countQuery := `SELECT COUNT(*) FROM (
+			SELECT x.message_id FROM (` + unionSQL + `) x GROUP BY x.message_id
+		)`
+	countArgs := append(append([]any{}, args...), partsArgs...)
 	var totalCount int
-	if err := s.db.QueryRowContext(ctx, countQuery, args...).Scan(&totalCount); err != nil {
+	if err := s.db.QueryRowContext(ctx, countQuery, countArgs...).Scan(&totalCount); err != nil {
 		return nil, err
 	}
 
-	// Then, get actual results with bm25 ranking
-	dataQuery := `SELECT m.message_id, m.conversation_id, m.role, m.content, m.created_at, bm25(messages_fts) as rank
-		FROM messages_fts f
-		JOIN messages m ON f.message_id = m.message_id
-		WHERE ` + whereStr + ` ORDER BY rank`
+	// Then, get actual results with bm25 ranking. A message that matched in
+	// both indexes keeps its best (most negative) score.
+	dataQuery := `SELECT m.message_id, m.conversation_id, m.role, m.content, m.created_at, MIN(x.rank) AS rank
+		FROM (` + unionSQL + `) x
+		JOIN messages m ON m.message_id = x.message_id
+		GROUP BY m.message_id, m.conversation_id, m.role, m.content, m.created_at
+		ORDER BY rank`
 
-	dataArgs := append([]any{}, args...) // copy args
+	dataArgs := append(append([]any{}, args...), partsArgs...)
 	if input.Limit > 0 {
 		dataQuery += " LIMIT ?"
 		dataArgs = append(dataArgs, input.Limit)

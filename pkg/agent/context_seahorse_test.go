@@ -340,7 +340,21 @@ func TestSeahorseAssemblePreservesActiveToolTurnAcrossSanitization(t *testing.T)
 			Parts: []seahorse.MessagePart{{
 				Type:       "tool_result",
 				ToolCallID: "tc_1",
-				Text:       "very large tool output",
+				// PR1 — the tool output must be genuinely LARGE.
+				//
+				// The token count of a message that has parts is now
+				// recomputed from the rehydrated form (see
+				// AddMessageWithPartsAndReasoning), so the count passed in
+				// here is ignored. The previous fixture asked for 200 tokens
+				// on a 22-character body, which used to be taken at face
+				// value and is now correctly measured as ~19 tokens — the
+				// tail no longer exceeded the budget, so the "preserve the
+				// active turn" path was never taken.
+				//
+				// The body below is sized so the stored count really does
+				// exceed the 210-token budget, which is the situation this
+				// test is about.
+				Text: strings.Repeat("very large tool output line\n", 30),
 			}},
 		},
 		{
