@@ -36,6 +36,12 @@ type ToolRegistry struct {
 	cfg              *config.ToolsConfig // optional; nil → fallback DefaultToolTimeoutSeconds
 	timeoutStats     *ToolTimeoutStats   // Q3 metric; nil-safe via lazy init
 	knowledgeStore   *ToolKnowledgeStore // optional persistent "lessons learned" per tool; nil = feature off
+	// intentPolicy is the rollout stage for the `intent` tool-call argument.
+	// It is READ under r.mu by ToProviderDefs / GetDefinitions, so the
+	// projection and the execution gate always agree on whether `intent`
+	// is advertised and whether it is required. Default = IntentModeOff
+	// (feature disabled) for every provider family.
+	intentPolicy IntentPolicy
 
 	// seenFirstSuccess tracks (channel:chatID:tool:errKind) keys for which we
 	// have already appended the "consider saving" soft prompt at the execution
@@ -110,6 +116,29 @@ func (r *ToolRegistry) ProjectionFrozen() bool {
 // honor per-tool and root TimeoutSeconds. Safe to call nil; cleared by passing nil.
 func (r *ToolRegistry) SetToolsConfig(cfg *config.ToolsConfig) {
 	r.cfg = cfg
+}
+
+// SetIntentPolicy sets the rollout stage for the `intent` tool-call argument.
+//
+// The policy is stored on the registry so the PROJECTION (ToProviderDefs /
+// GetDefinitions) and the EXECUTION gate (ExecuteWithContext) always agree:
+// a tool that is advertised as requiring `intent` is the same tool that is
+// rejected when `intent` is missing. Splitting the decision across two
+// places is exactly the class of bug that produced F2.12.
+//
+// The default is IntentModeOff — the feature is off for every provider
+// family until a family is explicitly opted in.
+func (r *ToolRegistry) SetIntentPolicy(policy IntentPolicy) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.intentPolicy = policy
+}
+
+// IntentPolicy returns the current rollout stage for `intent`.
+func (r *ToolRegistry) IntentPolicy() IntentPolicy {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.intentPolicy
 }
 
 // TimeoutStats returns the metric collector (Q3). Always non-nil after
@@ -728,8 +757,39 @@ func (r *ToolRegistry) ExecuteWithContext(
 		).WithError(fmt.Errorf("tool not found"))
 	}
 
+	// PR2 — the `intent` contract. This check sits AFTER the allowlist gate
+	// and the tool-existence check, immediately before the schema
+	// validation, so a phase-blocked tool still reports "temporarily
+	// unavailable" instead of "missing intent" (F2.7): the intent error
+	// must not leak phase state to the model.
+	//
+	// prepareIntentArgs returns a CLONE with `intent` removed. The
+	// caller's map is left untouched so the rationale survives into
+	// history (F2.6) — pkg/tools/toolloop.go:191 hands us the caller's
+	// own map, and that map is what gets persisted.
+	execArgs, intentErr := r.prepareIntentArgs(name, tool, args)
+	if intentErr != nil {
+		logger.WarnCF("tool", "Tool call missing required intent",
+			map[string]any{"tool": name, "error": intentErr.Error()})
+		res := ErrorResult(fmt.Sprintf("invalid arguments for tool %q: %s", name, intentErr)).
+			WithErrorKind(ErrInvalidInput).
+			WithError(fmt.Errorf("intent validation failed: %w", intentErr))
+		if tracker := r.getOrCreateSigTracker(channel, chatID); tracker != nil {
+			if hint := tracker.EscalateIfNeeded(SignatureKey{
+				Tool:    name,
+				ErrKind: res.ErrKind,
+				ArgSig:  "",
+			}, res.ForLLM, r.toolKnowledgeFor(name)); hint != "" {
+				res = appendEscalatorHint(res, hint, name, channel, chatID)
+			}
+		}
+		return res
+	}
+
 	// Validate arguments against the tool's declared schema.
-	if err := validateToolArgs(tool.Parameters(), args); err != nil {
+	// The validated map is the stripped one, so the tool never sees the
+	// `intent` field it does not declare.
+	if err := validateToolArgs(tool.Parameters(), execArgs); err != nil {
 		logger.WarnCF("tool", "Tool argument validation failed",
 			map[string]any{"tool": name, "error": err.Error()})
 
@@ -811,9 +871,9 @@ func (r *ToolRegistry) ExecuteWithContext(
 				map[string]any{
 					"tool": name,
 				})
-			execResult = asyncExec.ExecuteAsync(ctx, args, asyncCallback)
+			execResult = asyncExec.ExecuteAsync(ctx, execArgs, asyncCallback)
 		} else {
-			execResult = tool.Execute(ctx, args)
+			execResult = tool.Execute(ctx, execArgs)
 		}
 		done <- execResult
 	}()
@@ -1004,6 +1064,7 @@ func (r *ToolRegistry) GetDefinitions() []map[string]any {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
+	policy := r.intentPolicy
 	sorted := r.sortedToolNames()
 	definitions := make([]map[string]any, 0, len(sorted))
 	for _, name := range sorted {
@@ -1013,7 +1074,18 @@ func (r *ToolRegistry) GetDefinitions() []map[string]any {
 			continue
 		}
 
-		definitions = append(definitions, ToolToSchema(r.tools[name].Tool))
+		schema := ToolToSchema(r.tools[name].Tool)
+		// PR2: this is the SECOND schema emission path (F2.8). It must
+		// advertise `intent` exactly like ToProviderDefs does, otherwise
+		// the day a production caller appears, that caller sees schemas
+		// without `intent` while the runtime requires it — every call
+		// fails. The tool's own Parameters() map is never mutated.
+		if fn, ok := schema["function"].(map[string]any); ok {
+			if params, ok := fn["parameters"].(map[string]any); ok {
+				fn["parameters"] = injectIntentIntoParams(name, params, policy)
+			}
+		}
+		definitions = append(definitions, schema)
 	}
 	return definitions
 }
@@ -1055,6 +1127,7 @@ func (r *ToolRegistry) ToProviderDefs() []providers.ToolDefinition {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
+	policy := r.intentPolicy
 	sorted := r.sortedToolNames()
 	definitions := make([]providers.ToolDefinition, 0, len(sorted))
 	for _, name := range sorted {
@@ -1079,6 +1152,10 @@ func (r *ToolRegistry) ToProviderDefs() []providers.ToolDefinition {
 		name, _ := fn["name"].(string)
 		desc, _ := fn["description"].(string)
 		params, _ := fn["parameters"].(map[string]any)
+		// PR2: advertise `intent` in the projected schema. The tool's own
+		// Parameters() map is never mutated — injectIntentIntoParams
+		// rebuilds `properties` and `required` (F2.1).
+		params = injectIntentIntoParams(name, params, policy)
 		metadata := promptMetadataForTool(entry.Tool)
 
 		definitions = append(definitions, providers.ToolDefinition{

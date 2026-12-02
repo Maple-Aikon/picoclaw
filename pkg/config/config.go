@@ -1144,31 +1144,40 @@ type ToolsConfig struct {
 	// TimeoutSeconds is the default per-tool timeout in seconds applied to every
 	// native tool call (Phase 1 + Phase 3 fix). Default 120s. Set to 0 to disable
 	// the feature entirely (Q4 rollback). Per-tool overrides via `<name>.timeout_seconds`.
-	TimeoutSeconds int                `json:"timeout_seconds" yaml:"-"                env:"PICOCLAW_TOOLS_TIMEOUT_SECONDS"`
-	Web            WebToolsConfig     `json:"web"             yaml:"web,omitempty"`
-	Cron           CronToolsConfig    `json:"cron"            yaml:"-"`
-	Exec           ExecConfig         `json:"exec"            yaml:"-"`
-	Skills         SkillsToolsConfig  `json:"skills"          yaml:"skills,omitempty"`
-	MediaCleanup   MediaCleanupConfig `json:"media_cleanup"   yaml:"-"`
-	MCP            MCPConfig          `json:"mcp"             yaml:"-"`
-	AppendFile     ToolConfig         `json:"append_file"     yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_APPEND_FILE_"`
-	EditFile       ToolConfig         `json:"edit_file"       yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_EDIT_FILE_"`
-	FindSkills     ToolConfig         `json:"find_skills"     yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_FIND_SKILLS_"`
-	I2C            ToolConfig         `json:"i2c"             yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_I2C_"`
-	InstallSkill   ToolConfig         `json:"install_skill"   yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_INSTALL_SKILL_"`
-	ListDir        ToolConfig         `json:"list_dir"        yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_LIST_DIR_"`
-	LoadImage      ToolConfig         `json:"load_image"      yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_LOAD_IMAGE_"`
-	Message        MessageToolsConfig `json:"message"         yaml:"-"`
-	ReadFile       ReadFileToolConfig `json:"read_file"       yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_READ_FILE_"`
-	Serial         ToolConfig         `json:"serial"          yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_SERIAL_"`
-	SendFile       ToolConfig         `json:"send_file"       yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_SEND_FILE_"`
-	SendTTS        ToolConfig         `json:"send_tts"        yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_SEND_TTS_"`
-	Spawn          ToolConfig         `json:"spawn"           yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_SPAWN_"`
-	SpawnStatus    ToolConfig         `json:"spawn_status"    yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_SPAWN_STATUS_"`
-	SPI            ToolConfig         `json:"spi"             yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_SPI_"`
-	Subagent       ToolConfig         `json:"subagent"        yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_SUBAGENT_"`
-	WebFetch       ToolConfig         `json:"web_fetch"       yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_WEB_FETCH_"`
-	WriteFile      ToolConfig         `json:"write_file"      yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_WRITE_FILE_"`
+	TimeoutSeconds int `json:"timeout_seconds" yaml:"-"                env:"PICOCLAW_TOOLS_TIMEOUT_SECONDS"`
+	// Intent configures the staged rollout of the `intent` tool-call
+	// argument. The rollout is PER PROVIDER FAMILY and is OFF by default
+	// for every family: the failure mode of a required field a family does
+	// not fill is total tool failure, not degradation.
+	//
+	// The 4 goal-lifecycle tools are always exempt.
+	//
+	// See pkg/config/tool_intent.go and pkg/tools/intent.go.
+	Intent       ToolIntentConfig   `json:"intent" yaml:"intent,omitempty"`
+	Web          WebToolsConfig     `json:"web"             yaml:"web,omitempty"`
+	Cron         CronToolsConfig    `json:"cron"            yaml:"-"`
+	Exec         ExecConfig         `json:"exec"            yaml:"-"`
+	Skills       SkillsToolsConfig  `json:"skills"          yaml:"skills,omitempty"`
+	MediaCleanup MediaCleanupConfig `json:"media_cleanup"   yaml:"-"`
+	MCP          MCPConfig          `json:"mcp"             yaml:"-"`
+	AppendFile   ToolConfig         `json:"append_file"     yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_APPEND_FILE_"`
+	EditFile     ToolConfig         `json:"edit_file"       yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_EDIT_FILE_"`
+	FindSkills   ToolConfig         `json:"find_skills"     yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_FIND_SKILLS_"`
+	I2C          ToolConfig         `json:"i2c"             yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_I2C_"`
+	InstallSkill ToolConfig         `json:"install_skill"   yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_INSTALL_SKILL_"`
+	ListDir      ToolConfig         `json:"list_dir"        yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_LIST_DIR_"`
+	LoadImage    ToolConfig         `json:"load_image"      yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_LOAD_IMAGE_"`
+	Message      MessageToolsConfig `json:"message"         yaml:"-"`
+	ReadFile     ReadFileToolConfig `json:"read_file"       yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_READ_FILE_"`
+	Serial       ToolConfig         `json:"serial"          yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_SERIAL_"`
+	SendFile     ToolConfig         `json:"send_file"       yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_SEND_FILE_"`
+	SendTTS      ToolConfig         `json:"send_tts"        yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_SEND_TTS_"`
+	Spawn        ToolConfig         `json:"spawn"           yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_SPAWN_"`
+	SpawnStatus  ToolConfig         `json:"spawn_status"    yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_SPAWN_STATUS_"`
+	SPI          ToolConfig         `json:"spi"             yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_SPI_"`
+	Subagent     ToolConfig         `json:"subagent"        yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_SUBAGENT_"`
+	WebFetch     ToolConfig         `json:"web_fetch"       yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_WEB_FETCH_"`
+	WriteFile    ToolConfig         `json:"write_file"      yaml:"-"                                                     envPrefix:"PICOCLAW_TOOLS_WRITE_FILE_"`
 }
 
 // IsFilterSensitiveDataEnabled returns true if sensitive data filtering is enabled

@@ -349,6 +349,28 @@ func NewAgentInstance(
 		}
 	}
 
+	// PR2 — the `intent` rollout policy for this agent.
+	//
+	// The policy is resolved ONCE, at agent construction, from every
+	// provider family that could serve a chat turn (primary + fallbacks +
+	// the routing light/medium models). Resolving it here rather than per
+	// turn is deliberate:
+	//
+	//   - The projected tool schema is part of the prompt-cache prefix.
+	//     Flipping the policy mid-session would change the prefix and
+	//     invalidate the cache slot on every flip.
+	//   - A per-turn policy would race: two concurrent turns on one agent
+	//     could disagree about whether `intent` was required, and the
+	//     execution gate would then contradict the schema the model saw.
+	//
+	// The rollout is OFF for every family by default.
+	if cfg != nil {
+		toolsRegistry.SetIntentPolicy(tools.ResolveIntentPolicy(
+			&cfg.Tools.Intent,
+			intentPolicyFamilies(candidates, lightCandidates, mediumCandidates),
+		))
+	}
+
 	return &AgentInstance{
 		ID:                        agentID,
 		Name:                      agentName,
@@ -382,6 +404,35 @@ func NewAgentInstance(
 		MediumProvider:            mediumProvider,
 		CandidateProviders:        candidateProviders,
 	}
+}
+
+// intentPolicyFamilies collects every provider family that could serve a
+// chat turn for this agent: the primary chain, the image chain (the image
+// model does not drive tool calls, but it is part of the same agent's
+// routing surface and keeping it in the set is the conservative choice),
+// and the routing light/medium models.
+//
+// The list is used to decide the `intent` rollout stage. A family that is
+// not in the list would be an unknown fallback: if the runtime later fell
+// back to it, a `required` policy would start rejecting tool calls from a
+// family whose fill rate was never measured.
+func intentPolicyFamilies(candidateSets ...[]providers.FallbackCandidate) []string {
+	families := make([]string, 0, 4)
+	seen := make(map[string]struct{}, 4)
+	for _, set := range candidateSets {
+		for _, candidate := range set {
+			family := strings.TrimSpace(candidate.Provider)
+			if family == "" {
+				continue
+			}
+			if _, dup := seen[family]; dup {
+				continue
+			}
+			seen[family] = struct{}{}
+			families = append(families, family)
+		}
+	}
+	return families
 }
 
 // populateCandidateProvidersFromNames resolves each model name (alias or
