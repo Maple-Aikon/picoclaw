@@ -139,6 +139,26 @@ func runSchema(db *sql.DB) error {
 		`CREATE INDEX IF NOT EXISTS idx_summary_messages_message ON summary_messages(message_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_context_items_conv ON context_items(conversation_id, ordinal)`,
 
+		// PR3 — indexes on message_parts (decision Q1, Maple 2026-12-02).
+		//
+		// Baseline measured on the live DB (plan §R.4):
+		//
+		//	EXPLAIN QUERY PLAN SELECT part_id FROM message_parts WHERE message_id = 23;
+		//	  → SCAN message_parts          ← full scan, no index
+		//
+		// and a correlated NOT EXISTS over a 2 000-row sample took 9.63 s.
+		//
+		// `message_parts` had NO index on `message_id`, so loadMessageParts
+		// (one query per message, called for the whole history by GetMessages)
+		// was an N+1 over a full scan. That index is not an optimization —
+		// it is the difference between O(messages × parts) and an index
+		// lookup.
+		//
+		// Both are CREATE INDEX IF NOT EXISTS, so they are idempotent and
+		// need no data backfill: "no data migration", not "no schema change".
+		`CREATE INDEX IF NOT EXISTS idx_message_parts_message ON message_parts(message_id, ordinal)`,
+		`CREATE INDEX IF NOT EXISTS idx_message_parts_type ON message_parts(type)`,
+
 		// Drop old triggers before creating new ones so existing DBs get updated bodies.
 		// (CREATE TRIGGER IF NOT EXISTS does NOT replace an existing trigger body.)
 		`DROP TRIGGER IF EXISTS summaries_ai`,

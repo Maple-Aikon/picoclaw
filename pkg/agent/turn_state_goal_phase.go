@@ -153,8 +153,21 @@ func (ts *turnState) currentGoalPhase() GoalPhase {
 // so that ToProviderDefs() reflects the phase-appropriate set. Calling
 // it with phase == GoalPhase("") or unknown falls through to base-only
 // (the safest degrade).
+//
+// PR3 (task A4): this is also where the goal phase is snapshotted, so
+// phaseBoundaryJustClosed() can compare the phase of the previous
+// iteration with the current one. The snapshot is taken HERE because this
+// is the single place where the phase is computed for the wire — a
+// snapshot taken anywhere else could drift from the phase the LLM saw.
 func (ts *turnState) applyPhaseAllowlist(phase GoalPhase) {
-	if ts == nil || ts.agent == nil || ts.agent.Tools == nil {
+	if ts == nil {
+		return
+	}
+	// PR3 (task A4): snapshot the phase BEFORE the tool-registry guard, so
+	// the snapshot never depends on whether the registry is wired up. The
+	// snapshot is about the phase, not about the allowlist.
+	ts.snapshotGoalPhase(phase)
+	if ts.agent == nil || ts.agent.Tools == nil {
 		return
 	}
 	allowlist := resolveAgentToolAllowlistWithPhase(ts.agent.Definition, phase)
@@ -185,4 +198,102 @@ func (ts *turnState) applyPhaseAllowlist(phase GoalPhase) {
 	// tools (read_file/exec). The one-lock write is what keeps the two
 	// fields consistent.
 	ts.agent.Tools.SetPhaseAllowlist(allowlist, string(phase))
+}
+
+// snapshotGoalPhase records the goal phase of the iteration that is
+// about to talk to the LLM.
+//
+// PR3 (task A4). The snapshot is the "previous phase" side of the
+// phase-boundary comparison. It is written from applyPhaseAllowlist, the
+// single place where the phase is computed for the wire, so the snapshot
+// can never disagree with the phase the LLM actually saw.
+//
+// The iteration is recorded alongside the phase so that a phase change
+// inside the SAME iteration is distinguishable from a phase change that
+// happened in an earlier one.
+func (ts *turnState) snapshotGoalPhase(phase GoalPhase) {
+	if ts == nil {
+		return
+	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	ts.lastGoalPhase = phase
+	ts.lastGoalPhaseIter = ts.iteration
+}
+
+// phaseBoundaryJustClosed reports whether the turn just left the
+// CHECKPOINT phase for the OPEN phase — the moment a goal-phase segment
+// becomes eligible for compaction.
+//
+// PR3 (task A4), plan §5 conditions 1 and 2:
+//
+//  1. ts.currentGoalPhase() == GoalPhaseOpen (just left CHECKPOINT)
+//  2. ts.phaseBoundaryJustClosed() — the previous iteration was in
+//     CHECKPOINT
+//
+// The CHECKPOINT → OPEN transition is the signal because that is exactly
+// what `goal_progress` does: it extends the iteration cap, so the
+// resolver (`ResolveGoalPhase`) stops reporting CHECKPOINT and starts
+// reporting OPEN again. The phase segment that just closed is the context
+// of the phase that ended, and the next iteration is the first one that
+// does not need it any more.
+//
+// Why the comparison is strict:
+//
+//   - SET → OPEN is the transition that OPENS the first phase. There is
+//     no segment to close yet, so it must NOT fire.
+//   - OPEN → CHECKPOINT is the transition INTO the checkpoint. The
+//     checkpoint phase is still live, so there is nothing to close.
+//   - CHECKPOINT → OPEN is the only transition that closes a phase.
+//   - CHECKPOINT → FINAL / POST-FINAL ends the turn; no compaction
+//     follows, and the tail is still live.
+//
+// A phase change that is NOT one of these (for example OPEN → FINAL when
+// the ceiling is reached) does not fire either: the segment would still
+// contain the live turn.
+//
+// The snapshot must come from a strictly earlier iteration. A phase
+// change inside the same iteration is not a boundary — the boundary is
+// crossed between two iterations.
+func (ts *turnState) phaseBoundaryJustClosed() bool {
+	if ts == nil {
+		return false
+	}
+	ts.mu.RLock()
+	prevPhase := ts.lastGoalPhase
+	prevIter := ts.lastGoalPhaseIter
+	curIter := ts.iteration
+	ts.mu.RUnlock()
+
+	// No snapshot yet: the first iteration of the turn has no previous
+	// phase to compare against.
+	if prevIter == 0 || curIter == 0 {
+		return false
+	}
+	// The snapshot must belong to an EARLIER iteration.
+	if prevIter >= curIter {
+		return false
+	}
+	if prevPhase != GoalPhaseCheckpoint {
+		return false
+	}
+	// The current phase is resolved by the caller (currentGoalPhase) —
+	// this function only reports the "was CHECKPOINT" side, because the
+	// "is OPEN now" side depends on the goal store and must not be read
+	// twice.
+	return true
+}
+
+// phaseBoundaryClosedTransition reports the CHECKPOINT → OPEN boundary
+// as a pair, so the caller can apply plan §5 condition 1 (the phase is
+// OPEN right now) without resolving the phase a second time.
+//
+// It returns (true, true) when the previous iteration was in CHECKPOINT
+// and the current phase is OPEN — the exact moment a phase segment
+// becomes eligible for compaction.
+func (ts *turnState) phaseBoundaryClosedTransition(currentPhase GoalPhase) bool {
+	if currentPhase != GoalPhaseOpen {
+		return false
+	}
+	return ts.phaseBoundaryJustClosed()
 }

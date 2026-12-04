@@ -850,6 +850,43 @@ func (s *Store) GetRootSummaries(ctx context.Context, convID int64) ([]Summary, 
 
 // --- Context Item Operations ---
 
+// GetPhaseBoundaries returns the message IDs of every `goal_progress`
+// tool-call in a conversation, ascending.
+//
+// A "phase boundary" is the point where the LLM called `goal_progress` —
+// the checkpoint handshake that ends one goal phase and starts the next.
+// PR3 uses those boundaries to cut the conversation into phase segments
+// so each segment can be summarized on its own (plan §3, §R.4).
+//
+// The message_parts row is the source of truth: `goal_progress` is
+// persisted as a `tool_use` part with `name = 'goal_progress'`.
+//
+// Boundaries whose message is NOT in `context_items` are still returned —
+// the filter belongs to the layer above (a cleared turn is not an error,
+// it is just not a boundary we can compact). Measured on the live DB:
+// 445 of 458 boundaries (97.2%) are still in context_items; the other 13
+// belong to turns that were cleared.
+//
+// Index: `idx_message_parts_type` (plan §R.4) makes the `type =` filter
+// cheap; `idx_messages_conversation` narrows the join.
+//
+// This shares its query with phaseBoundaryCalls (short_phase_compaction.go)
+// so there is ONE place that knows how a phase boundary is stored. The
+// helper also resolves each boundary's tool_result; that extra join is
+// what lets the segment collector cut at a closed tool pair instead of a
+// half-open one.
+func (s *Store) GetPhaseBoundaries(ctx context.Context, convID int64) ([]int64, error) {
+	calls, err := s.phaseBoundaryCalls(ctx, convID)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]int64, 0, len(calls))
+	for _, c := range calls {
+		ids = append(ids, c.MessageID)
+	}
+	return ids, nil
+}
+
 // GetContextItems retrieves context items for a conversation, ordered by ordinal.
 func (s *Store) GetContextItems(ctx context.Context, convID int64) ([]ContextItem, error) {
 	rows, err := s.db.QueryContext(

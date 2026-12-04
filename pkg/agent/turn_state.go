@@ -230,6 +230,26 @@ type turnState struct {
 	lastExtensionAtIter int    // Phase 10.1: iteration number when ExtendIterationCap last fired (0 = never extended)
 	goalFinalized       bool   // Phase 11: set true after complete_goal tool call so the loop breaks immediately.
 
+	// lastGoalPhase / lastGoalPhaseIter snapshot the goal phase as of the
+	// last iteration that actually talked to the LLM.
+	//
+	// PR3 (task A4) needs to answer one question: "did the phase just
+	// change from CHECKPOINT back to OPEN?" — that transition is the phase
+	// boundary a phase-segment compaction may act on (plan §5, condition 1
+	// and 2).
+	//
+	// The snapshot is taken in applyPhaseAllowlist, which runs once per
+	// iteration right before the LLM call (pipeline_llm.go). That is the
+	// only place the phase is computed for the wire, so the snapshot
+	// cannot drift from the phase the LLM actually saw.
+	//
+	// lastGoalPhaseIter is the iteration the snapshot belongs to. It
+	// distinguishes "same iteration, phase changed" from "a later
+	// iteration" — without it a snapshot taken in iteration N would still
+	// look like the previous phase in iteration N+1.
+	lastGoalPhase     GoalPhase
+	lastGoalPhaseIter int
+
 	postCompleteGoalReportSent bool // Phase 12.7: emit the final-report hint once after complete_goal; resets to true after the post-final-report iter runs.
 	pendingFinalReportIter     bool // Phase 12.9: transient signal set at top of body if this iter is the post-complete_goal final-report iter; consumed + cleared at end of body.
 
