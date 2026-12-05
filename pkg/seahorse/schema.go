@@ -159,6 +159,30 @@ func runSchema(db *sql.DB) error {
 		`CREATE INDEX IF NOT EXISTS idx_message_parts_message ON message_parts(message_id, ordinal)`,
 		`CREATE INDEX IF NOT EXISTS idx_message_parts_type ON message_parts(type)`,
 
+		// PR3 §R.22.5 (F105) — partial index on the tool_result side of
+		// the phase-boundary join.
+		//
+		// Measured on a writable copy of the live DB (plan §R.22.5), the
+		// 498-conversation loop took:
+		//
+		//	without this index : 27.56 s
+		//	with this index    :  5.96 s   (~4.6x)
+		//	build time         :  0.055 s
+		//
+		// Without it SQLite builds a TRANSIENT AUTOMATIC PARTIAL COVERING
+		// INDEX for every single query (EXPLAIN QUERY PLAN shows
+		// "SEARCH tr USING AUTOMATIC PARTIAL COVERING INDEX"), which is
+		// the real cost — not a full table scan.
+		//
+		// Partial (WHERE type='tool_result') because only the result
+		// side is joined by tool_call_id; the tool_use side is matched by
+		// message_id, which idx_message_parts_message already covers.
+		//
+		// CREATE INDEX IF NOT EXISTS ⇒ idempotent, created by runSchema on
+		// the first open after deploy, no data backfill (an index does not
+		// change a column).
+		`CREATE INDEX IF NOT EXISTS idx_mp_tool_call_id_result ON message_parts(tool_call_id) WHERE type = 'tool_result'`,
+
 		// Drop old triggers before creating new ones so existing DBs get updated bodies.
 		// (CREATE TRIGGER IF NOT EXISTS does NOT replace an existing trigger body.)
 		`DROP TRIGGER IF EXISTS summaries_ai`,
