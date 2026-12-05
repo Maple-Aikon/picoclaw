@@ -30,6 +30,17 @@ type CreateSummaryInput struct {
 	SourceMessageTokens  int
 	Model                string
 	ParentIDs            []string // For condensed: child summary IDs being condensed
+
+	// SummaryID is the caller-supplied id of the summary. When set, the
+	// insert is idempotent: a second call with the same id returns the
+	// row that already exists instead of creating a duplicate.
+	//
+	// When empty, the store generates one (sum_<unixnano>).
+	//
+	// PR3 §R.15 / §R.20.3: phase summaries need a STABLE id derived from
+	// the segment they replace, so re-running the compaction over the same
+	// segment is a no-op.
+	SummaryID string
 }
 
 // --- Conversation Operations ---
@@ -636,10 +647,28 @@ func (s *Store) loadMessageParts(ctx context.Context, msgID int64) ([]MessagePar
 // --- Summary Operations ---
 
 // CreateSummary creates a new summary and indexes it in FTS5.
+//
+// Idempotency:
+//
+// When input.SummaryID is set, the call is idempotent: the summary id is
+// the caller's key, and a second call with the same key returns the row
+// that already exists instead of inserting a duplicate. That is what lets
+// PR3 re-run the phase compaction over the same segment without piling up
+// duplicate phase summaries.
+//
+// When the id already exists but belongs to a DIFFERENT conversation, the
+// call fails: silently handing back another conversation's summary would
+// attach it to the wrong conversation.
+//
+// When input.SummaryID is empty the store generates one (sum_<unixnano>),
+// which is NOT idempotent — that is the pre-PR3 behaviour and it stays.
 func (s *Store) CreateSummary(ctx context.Context, input CreateSummaryInput) (*Summary, error) {
 	// Generate summary ID
 	now := time.Now().UTC()
-	summaryID := generateSummaryID(input.Content, now)
+	summaryID := input.SummaryID
+	if summaryID == "" {
+		summaryID = generateSummaryID(input.Content, now)
+	}
 
 	var earliestAt, latestAt sql.NullString
 	if input.EarliestAt != nil {
@@ -655,11 +684,28 @@ func (s *Store) CreateSummary(ctx context.Context, input CreateSummaryInput) (*S
 	}
 	defer tx.Rollback()
 
-	_, err = tx.ExecContext(ctx,
+	// PR3 §R.21 (MED-1): the conflict target is the summary_id PRIMARY KEY.
+	//
+	// The previous statement was `INSERT OR IGNORE`, which swallows EVERY
+	// constraint violation of the row — NOT NULL and CHECK included — and
+	// reports it as "the row already exists". The caller then took the
+	// "already there" branch and reported a wrong reason for the failure.
+	//
+	// `ON CONFLICT(summary_id) DO NOTHING` ignores exactly one thing: a
+	// duplicate primary key. A NOT NULL or CHECK violation still raises,
+	// so it can never be mistaken for "already exists".
+	//
+	// Honest caveat: with the current schema and Go callers this
+	// difference is not observable — content/kind are Go strings, so NULL
+	// is unreachable, and the summaries table has no CHECK constraint. The
+	// change is defensive: it keeps the "already exists" signal meaning
+	// exactly one thing as the schema grows.
+	res, err := tx.ExecContext(ctx,
 		`INSERT INTO summaries (summary_id, conversation_id, kind, depth, content, token_count,
 			earliest_at, latest_at, descendant_count, descendant_token_count,
 			source_message_token_count, model)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(summary_id) DO NOTHING`,
 		summaryID, input.ConversationID, string(input.Kind), input.Depth,
 		input.Content, input.TokenCount,
 		earliestAt, latestAt,
@@ -668,6 +714,30 @@ func (s *Store) CreateSummary(ctx context.Context, input CreateSummaryInput) (*S
 	)
 	if err != nil {
 		return nil, fmt.Errorf("insert summary: %w", err)
+	}
+
+	// The insert is skipped only when the summary_id already exists.
+	// RowsAffected == 0 means "already there" — return that row instead
+	// of creating a duplicate.
+	inserted, err := res.RowsAffected()
+	if err != nil {
+		return nil, fmt.Errorf("insert summary rows affected: %w", err)
+	}
+	if inserted == 0 {
+		if err := tx.Rollback(); err != nil {
+			return nil, fmt.Errorf("rollback: %w", err)
+		}
+		existing, err := s.GetSummary(ctx, summaryID)
+		if err != nil {
+			return nil, fmt.Errorf("summary %s already exists but could not be read: %w", summaryID, err)
+		}
+		if existing.ConversationID != input.ConversationID {
+			return nil, fmt.Errorf(
+				"summary %s belongs to conversation %d, not %d",
+				summaryID, existing.ConversationID, input.ConversationID,
+			)
+		}
+		return existing, nil
 	}
 
 	// FTS trigger will fire automatically for summaries table insert
