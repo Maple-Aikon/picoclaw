@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"syscall"
 	"testing"
+	"time"
 )
 
 type stubNetError struct {
@@ -496,5 +497,97 @@ func TestIsImageSizeError(t *testing.T) {
 	}
 	if IsImageSizeError("normal error message") {
 		t.Error("should not match normal error")
+	}
+}
+
+// TestClassifyError_CooldownExhausted_Waitable: a typed cooldown exhaustion
+// with a waitable standard cooldown classifies as the dedicated
+// FailoverCooldown reason - NEVER as FailoverRateLimit, because the generic
+// transient retry path would swallow it with a 2s/4s backoff.
+func TestClassifyError_CooldownExhausted_Waitable(t *testing.T) {
+	ce := NewCooldownExhaustedError([]FallbackAttempt{
+		{Provider: "openai", Model: "gpt-4", IdentityKey: "openai/gpt-4", Skipped: true,
+			CooldownState: CooldownStateStandard, CooldownRemaining: time.Minute},
+	})
+	got := ClassifyError(ce, "", "")
+	if got == nil {
+		t.Fatal("expected classification for waitable cooldown exhaustion")
+	}
+	if got.Reason != FailoverCooldown {
+		t.Errorf("Reason = %q, want %q", got.Reason, FailoverCooldown)
+	}
+	if got.Reason == FailoverRateLimit {
+		t.Error("cooldown must not be classified as FailoverRateLimit")
+	}
+	if got.Provider != "openai" || got.Model != "gpt-4" {
+		t.Errorf("provider/model = %q/%q, want openai/gpt-4", got.Provider, got.Model)
+	}
+	// The original error must stay reachable through the wrapper.
+	var cooldownErr *CooldownExhaustedError
+	if !errors.As(got, &cooldownErr) {
+		t.Error("FailoverError must wrap the typed cooldown error")
+	}
+}
+
+// TestClassifyError_CooldownExhausted_BillingNotClassified: a billing-blocked
+// candidate set is never waitable, so it must not be classified as
+// fallback-able at all (fail fast).
+func TestClassifyError_CooldownExhausted_BillingNotClassified(t *testing.T) {
+	ce := NewCooldownExhaustedError([]FallbackAttempt{
+		{Provider: "openai", Model: "gpt-4", IdentityKey: "openai/gpt-4", Skipped: true,
+			CooldownState: CooldownStateBilling, CooldownRemaining: 5 * time.Hour},
+	})
+	if got := ClassifyError(ce, "", ""); got != nil {
+		t.Fatalf("billing cooldown must not be classified as fallback-able, got %v", got)
+	}
+}
+
+// TestClassifyError_CooldownExhausted_ShortestWaitableCandidate: the
+// classification must name the SHORTEST waitable candidate, so the retry loop
+// waits on the candidate that recovers first.
+func TestClassifyError_CooldownExhausted_ShortestWaitableCandidate(t *testing.T) {
+	ce := NewCooldownExhaustedError([]FallbackAttempt{
+		{Provider: "openai", Model: "gpt-4", IdentityKey: "openai/gpt-4", Skipped: true,
+			CooldownState: CooldownStateStandard, CooldownRemaining: 5 * time.Minute},
+		{Provider: "anthropic", Model: "claude", IdentityKey: "anthropic/claude", Skipped: true,
+			CooldownState: CooldownStateStandard, CooldownRemaining: time.Minute},
+		{Provider: "billing", Model: "x", IdentityKey: "billing/x", Skipped: true,
+			CooldownState: CooldownStateBilling, CooldownRemaining: 5 * time.Hour},
+	})
+	shortest, ok := ce.ShortestWaitable()
+	if !ok {
+		t.Fatal("expected a waitable candidate")
+	}
+	if shortest.IdentityKey != "anthropic/claude" {
+		t.Errorf("shortest = %q, want %q", shortest.IdentityKey, "anthropic/claude")
+	}
+
+	got := ClassifyError(ce, "", "")
+	if got == nil {
+		t.Fatal("expected classification")
+	}
+	if got.Provider != "anthropic" || got.Model != "claude" {
+		t.Errorf("classified %q/%q, want anthropic/claude", got.Provider, got.Model)
+	}
+}
+
+// TestClassifyError_CooldownExhausted_MixedWithBilling_StillWaitable: a
+// billing-blocked candidate must NOT displace a waitable standard cooldown.
+func TestClassifyError_CooldownExhausted_MixedWithBilling_StillWaitable(t *testing.T) {
+	ce := NewCooldownExhaustedError([]FallbackAttempt{
+		{Provider: "billing", Model: "x", IdentityKey: "billing/x", Skipped: true,
+			CooldownState: CooldownStateBilling, CooldownRemaining: 5 * time.Hour},
+		{Provider: "openai", Model: "gpt-4", IdentityKey: "openai/gpt-4", Skipped: true,
+			CooldownState: CooldownStateStandard, CooldownRemaining: 90 * time.Second},
+	})
+	got := ClassifyError(ce, "", "")
+	if got == nil {
+		t.Fatal("a waitable candidate must survive a billing-blocked sibling")
+	}
+	if got.Reason != FailoverCooldown {
+		t.Errorf("Reason = %q, want %q", got.Reason, FailoverCooldown)
+	}
+	if got.Provider != "openai" {
+		t.Errorf("classified %q, want openai", got.Provider)
 	}
 }

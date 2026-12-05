@@ -94,6 +94,15 @@ const (
 	FailoverContextOverflow FailoverReason = "context_overflow"
 	FailoverOverloaded      FailoverReason = "overloaded"
 	FailoverUnknown         FailoverReason = "unknown"
+	// FailoverCooldown marks a typed cooldown exhaustion: every fallback
+	// candidate was skipped because it was in cooldown.
+	//
+	// It is deliberately NOT FailoverRateLimit. The generic transient retry
+	// path treats FailoverRateLimit as transient (2s / 4s backoff), which can
+	// never outlast a 60s standard cooldown - the error would be swallowed
+	// before the cooldown-aware wait could run. A dedicated reason keeps the
+	// cooldown error out of that switch entirely.
+	FailoverCooldown FailoverReason = "cooldown"
 )
 
 // FailoverError wraps an LLM provider error with classification metadata.

@@ -159,6 +159,31 @@ func ClassifyError(err error, provider, model string) *FailoverError {
 		return nil
 	}
 
+	// Typed cooldown exhaustion: every candidate was skipped because it was
+	// in cooldown. This check must come BEFORE any string matching, so a
+	// genuine provider error whose message happens to mention a cooldown is
+	// not misclassified.
+	//
+	// A billing-blocked candidate set is never waitable (a billing disable
+	// outlives any turn), so it fails fast with no fallback at all. A set
+	// that contains at least one waitable standard cooldown is classified
+	// with the dedicated FailoverCooldown reason - deliberately NOT
+	// FailoverRateLimit, which the generic transient retry path would
+	// swallow with a 2s/4s backoff that can never outlast a 60s cooldown.
+	var cooldownErr *CooldownExhaustedError
+	if errors.As(err, &cooldownErr) {
+		shortest, ok := cooldownErr.ShortestWaitable()
+		if !ok {
+			return nil
+		}
+		return &FailoverError{
+			Reason:   FailoverCooldown,
+			Provider: shortest.Provider,
+			Model:    shortest.Model,
+			Wrapped:  err,
+		}
+	}
+
 	// Context deadline exceeded: treat as timeout, always fallback.
 	if err == context.DeadlineExceeded {
 		return &FailoverError{
