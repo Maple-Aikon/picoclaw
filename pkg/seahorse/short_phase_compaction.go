@@ -9,21 +9,25 @@ package seahorse
 //   §R.5 tool-sequence boundary (AC6)
 //
 // ---------------------------------------------------------------------------
-// MEASURED on the live DB (2026-12-04, 131 conversations, 486 boundaries)
+// MEASURED on the live DB (2026-12-04, re-measured 2026-12-05)
 // ---------------------------------------------------------------------------
 //   - a goal_progress assistant message never carries more than one
-//     tool_use part                                       -> 0/486
-//   - its tool_result always lives in the NEXT message, linked
-//     by tool_call_id                                     -> 486/486
+//     tool_use part
+//   - its tool_result lives in the NEXT message, linked by tool_call_id
 //   - that result is always the LAST message of the contiguous
-//     tool-role run that follows the boundary             -> 0/486 exceptions
-//   - 462 of 486 boundaries are usable (both the boundary message
-//     and its result are still present in context_items)
-//   - 462/462 candidate segments pass BOTH closure rules below
+//     tool-role run that follows the boundary
+//   - 504 goal_progress calls exist in total; 17 of them have NO
+//     tool_result (the LEFT JOIN yields NULL) and 23 of the remaining
+//     487 FAILED or granted no budget
+//   - 464 calls are real phase boundaries (successful AND extending the
+//     iteration cap) — that is the number A4 agrees with
 //
 // So the cut point is the message holding the tool_result of the
 // goal_progress call. No run-extension logic is needed — the run length
 // after a boundary is always 1.
+//
+// The counts above are a snapshot, not a constant: re-measure before
+// quoting them (PR3 §R.20.8).
 //
 // ---------------------------------------------------------------------------
 // THE TWO CLOSURE RULES (AC6)
@@ -55,6 +59,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	toolshared "github.com/sipeed/picoclaw/pkg/tools/shared"
 )
 
 const (
@@ -161,6 +167,12 @@ type phaseBoundaryCall struct {
 	ResultMessageID int64
 }
 
+// phaseBoundaryResult is one persisted tool_result of a goal_progress call.
+type phaseBoundaryResult struct {
+	MessageID int64
+	Text      string
+}
+
 // phaseCtxItem is one row of context_items.
 type phaseCtxItem struct {
 	Ordinal    int
@@ -185,54 +197,169 @@ type toolCallLoc struct {
 	ResultMessageID int64
 }
 
-// phaseBoundaryCalls returns every goal_progress tool-call of a
-// conversation, ascending by message id.
+// phaseBoundaryStats counts what phaseBoundaryCalls saw but did NOT accept.
 //
-// The result message is resolved by joining on tool_call_id. The join is
-// a LEFT JOIN because a boundary whose result was never persisted is
-// still a boundary — the caller decides what to do with it.
-func (s *Store) phaseBoundaryCalls(ctx context.Context, convID int64) ([]phaseBoundaryCall, error) {
-	rows, err := s.db.QueryContext(
-		ctx,
-		`SELECT tu.message_id, tu.tool_call_id, tr.message_id
+// PR3 §R.23 (F115): the counters used to live only in the plan text, with
+// no place to go. This struct is that place, and the callers propagate it
+// (or explicitly discard it).
+type phaseBoundaryStats struct {
+	// TotalCalls = every goal_progress tool_use in the conversation.
+	TotalCalls int
+	// AcceptedCalls = calls that became boundaries.
+	AcceptedCalls int
+	// MissingResultCalls = calls whose tool_result was never persisted.
+	MissingResultCalls int
+	// FailedCalls = calls whose result is not a successful extend.
+	FailedCalls int
+	// AmbiguousResultRows = tool_result rows of calls that had MORE THAN
+	// ONE result inside the same conversation (contradictory ⇒ the call
+	// is skipped, never guessed).
+	AmbiguousResultRows int
+	// LegacyNoticeRows = rows whose text carries a notice OUTSIDE the
+	// producer-controlled region (legacy-layout tripwire, F116). This is
+	// a CLASSIFIER, not a policy input: see
+	// toolshared.HasNoticeOutsideProducerRegion.
+	LegacyNoticeRows int
+}
+
+// phaseBoundaryCalls returns every goal-phase boundary of a conversation,
+// ascending by message id, plus the stats of what it saw.
+//
+// What counts as a boundary:
+//
+// A goal phase ends when the agent-side phase resolver flips
+// CHECKPOINT -> OPEN, and that happens exactly when a goal_progress call
+// SUCCEEDED and extended the iteration cap (A4,
+// pkg/agent/turn_state_goal_phase.go). A goal_progress call that failed,
+// or that succeeded without granting any budget, leaves the phase alone —
+// it is NOT a boundary.
+//
+// The persisted tool_result text is the source of truth for "did it
+// succeed and extend": toolshared.IsGoalProgressPhaseBoundary encodes
+// exactly that, and the same constants produce the text
+// (pkg/agent/goal/tools.go), so producer and matcher cannot drift.
+//
+// The result message is resolved by joining on tool_call_id. The join is a
+// LEFT JOIN because a boundary whose result was never persisted must NOT
+// kill the query: measured on the live DB (2026-12-05), 17 of 504
+// goal_progress calls have no tool_result at all. Those rows are simply
+// not boundaries — skipped, not an error.
+//
+// PR3 §R.22.4 (F104): the tool_result side is constrained to the SAME
+// conversation as the tool_use. Measured on the live DB: 239 tool_call_ids
+// appear in more than one conversation, so an unconstrained join can pair
+// a call with a result that belongs to a different conversation.
+//
+// PR3 §R.22.7 / §R.23 (F115): a call with MORE THAN ONE result inside the
+// same conversation is contradictory. Such a call is skipped (never
+// guessed) and counted in AmbiguousResultRows.
+// phaseBoundaryCallsSQL is the query that finds the goal_progress calls of
+// ONE conversation together with their tool_result.
+//
+// It is a package-level constant so the live-DB harness can EXPLAIN the
+// EXACT production statement (PR3 §R.23, F114) instead of a hand-copied
+// paraphrase that could drift.
+const phaseBoundaryCallsSQL = `SELECT tu.message_id, tu.tool_call_id, tr.message_id, tr.text
 		 FROM message_parts tu
 		 JOIN messages m ON m.message_id = tu.message_id
 		 LEFT JOIN message_parts tr
-		       ON tr.tool_call_id = tu.tool_call_id AND tr.type = 'tool_result'
+		       ON tr.tool_call_id = tu.tool_call_id
+		      AND tr.type = 'tool_result'
+		      AND tr.message_id IN (
+		          SELECT mr.message_id FROM messages mr
+		          WHERE mr.conversation_id = m.conversation_id
+		      )
 		 WHERE m.conversation_id = ?
 		   AND tu.type = 'tool_use'
 		   AND tu.name = 'goal_progress'
-		 ORDER BY tu.message_id`,
-		convID,
-	)
+		 ORDER BY tu.message_id`
+
+func (s *Store) phaseBoundaryCalls(ctx context.Context, convID int64) ([]phaseBoundaryCall, phaseBoundaryStats, error) {
+	rows, err := s.db.QueryContext(ctx, phaseBoundaryCallsSQL, convID)
 	if err != nil {
-		return nil, err
+		return nil, phaseBoundaryStats{}, err
 	}
 	defer rows.Close()
 
-	var calls []phaseBoundaryCall
-	seen := make(map[string]bool)
+	var stats phaseBoundaryStats
+	// One entry per goal_progress call; a call with several results has
+	// several rows and is resolved AFTER the loop.
+	type callGroup struct {
+		msgID      int64
+		toolCallID string
+		results    []phaseBoundaryResult
+	}
+	var order []string
+	groups := make(map[string]*callGroup)
+
 	for rows.Next() {
-		var msgID, resultID int64
-		var toolCallID string
-		if err := rows.Scan(&msgID, &toolCallID, &resultID); err != nil {
-			return nil, err
+		var msgID int64
+		var toolCallID sql.NullString
+		var resultID sql.NullInt64
+		var resultText sql.NullString
+		if err := rows.Scan(&msgID, &toolCallID, &resultID, &resultText); err != nil {
+			return nil, stats, err
 		}
-		key := fmt.Sprintf("%d|%s", msgID, toolCallID)
-		if seen[key] {
+		key := fmt.Sprintf("%d|%s", msgID, toolCallID.String)
+		g, ok := groups[key]
+		if !ok {
+			g = &callGroup{msgID: msgID, toolCallID: toolCallID.String}
+			groups[key] = g
+			order = append(order, key)
+		}
+		if !resultID.Valid {
+			// No tool_result at all: the call never got a verdict, so it
+			// cannot be a boundary. The LEFT JOIN produced NULL, which is
+			// not an error.
 			continue
 		}
-		seen[key] = true
-		calls = append(calls, phaseBoundaryCall{
-			MessageID:       msgID,
-			ToolCallID:      toolCallID,
-			ResultMessageID: resultID,
+		g.results = append(g.results, phaseBoundaryResult{
+			MessageID: resultID.Int64,
+			Text:      resultText.String,
 		})
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, stats, err
 	}
-	return calls, nil
+
+	var calls []phaseBoundaryCall
+	for _, key := range order {
+		g := groups[key]
+		stats.TotalCalls++
+		switch {
+		case len(g.results) == 0:
+			// The result was never persisted (or lives in another
+			// conversation) ⇒ not a boundary.
+			stats.MissingResultCalls++
+			continue
+		case len(g.results) > 1:
+			// Contradictory: more than one result for the same call in
+			// the same conversation. Skip the call instead of guessing
+			// which result is the real one.
+			stats.AmbiguousResultRows += len(g.results)
+			continue
+		}
+		text := g.results[0].Text
+		// The call failed, or succeeded without extending the cap: the
+		// agent-side phase never moved, so this is not a boundary.
+		if !toolshared.IsGoalProgressPhaseBoundary(text) {
+			stats.FailedCalls++
+			continue
+		}
+		// Tripwire only: the text carries a notice outside the producer
+		// region (legacy layout, or an LLM body quoting the notice).
+		// It CLASSIFIES the row; it never changes the decision.
+		if toolshared.HasNoticeOutsideProducerRegion(text) {
+			stats.LegacyNoticeRows++
+		}
+		stats.AcceptedCalls++
+		calls = append(calls, phaseBoundaryCall{
+			MessageID:       g.msgID,
+			ToolCallID:      g.toolCallID,
+			ResultMessageID: g.results[0].MessageID,
+		})
+	}
+	return calls, stats, nil
 }
 
 // phaseContextItems returns every context_items row of a conversation,
@@ -290,7 +417,7 @@ func (s *Store) phaseContextItems(ctx context.Context, convID int64) ([]phaseCtx
 // that belong to each candidate segment — the number of message_parts
 // queries scales with the segment size, not with the history length.
 func (s *Store) collectPhaseSegments(ctx context.Context, convID int64) ([]phaseSegment, error) {
-	calls, err := s.phaseBoundaryCalls(ctx, convID)
+	calls, _, err := s.phaseBoundaryCalls(ctx, convID)
 	if err != nil {
 		return nil, err
 	}

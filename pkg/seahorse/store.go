@@ -876,7 +876,7 @@ func (s *Store) GetRootSummaries(ctx context.Context, convID int64) ([]Summary, 
 // what lets the segment collector cut at a closed tool pair instead of a
 // half-open one.
 func (s *Store) GetPhaseBoundaries(ctx context.Context, convID int64) ([]int64, error) {
-	calls, err := s.phaseBoundaryCalls(ctx, convID)
+	calls, _, err := s.phaseBoundaryCalls(ctx, convID)
 	if err != nil {
 		return nil, err
 	}
