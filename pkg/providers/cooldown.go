@@ -10,6 +10,27 @@ const (
 	defaultFailureWindow = 24 * time.Hour
 )
 
+// CooldownState describes WHY a candidate is currently unavailable.
+//
+// The standard cooldown and the billing disable are two separate pieces of
+// state with separate expiries. Only the standard cooldown is ever waited on;
+// a billing disable is an operator-level condition that outlives any turn.
+//
+// NOTE: CooldownRemaining (below) returns the MAX of the two expiries and
+// therefore must NOT be used to decide waitability or to size a wait. Use
+// CooldownStateFor instead - it reports the state and the remaining time for
+// that state only.
+type CooldownState string
+
+const (
+	// CooldownStateNone means the candidate is not in cooldown at all.
+	CooldownStateNone CooldownState = "none"
+	// CooldownStateStandard is the standard exponential cooldown. Waitable.
+	CooldownStateStandard CooldownState = "standard"
+	// CooldownStateBilling is a billing disable. Never waitable.
+	CooldownStateBilling CooldownState = "billing"
+)
+
 // CooldownTracker manages per-provider cooldown state for the fallback chain.
 // Thread-safe via sync.RWMutex. In-memory only (resets on restart).
 type CooldownTracker struct {
@@ -107,8 +128,50 @@ func (ct *CooldownTracker) IsAvailable(provider string) bool {
 	return true
 }
 
+// CooldownStateFor returns the cooldown state of a provider together with the
+// remaining time FOR THAT STATE ONLY.
+//
+// Unlike CooldownRemaining, this never mixes the two expiries:
+//   - Billing is active iff now < entry.DisabledUntil -> CooldownStateBilling
+//     and the remaining time until DisabledUntil.
+//   - Otherwise, if now < entry.CooldownEnd -> CooldownStateStandard and the
+//     remaining time until CooldownEnd.
+//   - Otherwise -> CooldownStateNone and 0.
+//
+// It deliberately does NOT consult entry.DisabledReason: MarkFailure never
+// clears that field, so it stays stale after the billing window expires and
+// would misreport a candidate that has since fallen back to a standard
+// cooldown (or to no cooldown at all).
+func (ct *CooldownTracker) CooldownStateFor(provider string) (CooldownState, time.Duration) {
+	ct.mu.RLock()
+	defer ct.mu.RUnlock()
+
+	entry := ct.entries[provider]
+	if entry == nil {
+		return CooldownStateNone, 0
+	}
+
+	now := ct.nowFunc()
+
+	// Billing disable takes precedence (it is the longer, non-waitable state).
+	if !entry.DisabledUntil.IsZero() && now.Before(entry.DisabledUntil) {
+		return CooldownStateBilling, entry.DisabledUntil.Sub(now)
+	}
+
+	// Standard cooldown.
+	if !entry.CooldownEnd.IsZero() && now.Before(entry.CooldownEnd) {
+		return CooldownStateStandard, entry.CooldownEnd.Sub(now)
+	}
+
+	return CooldownStateNone, 0
+}
+
 // CooldownRemaining returns how long until the provider becomes available.
 // Returns 0 if already available.
+//
+// WARNING: this returns the MAX of the billing and standard expiries. Use
+// CooldownStateFor when the two must be distinguished (e.g. to decide
+// whether a candidate is waitable).
 func (ct *CooldownTracker) CooldownRemaining(provider string) time.Duration {
 	ct.mu.RLock()
 	defer ct.mu.RUnlock()

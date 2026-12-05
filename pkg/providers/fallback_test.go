@@ -3,6 +3,7 @@ package providers
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -694,5 +695,127 @@ func TestFallbackExhaustedError_Message(t *testing.T) {
 	msg := e.Error()
 	if msg == "" {
 		t.Error("expected non-empty error message")
+	}
+}
+
+// TestFallback_AllSkipped_ReturnsPerCandidateCooldownState verifies that the
+// all-skipped path returns the TYPED cooldown error and that every attempt
+// carries its own cooldown state, identity key and remaining time.
+func TestFallback_AllSkipped_ReturnsPerCandidateCooldownState(t *testing.T) {
+	ct := NewCooldownTracker()
+	fc := NewFallbackChain(ct, nil)
+	// Candidate A: standard cooldown (waitable). Candidate B: billing disable (never waitable).
+	ct.MarkFailure(ModelKey("openai", "gpt-4"), FailoverRateLimit)
+	ct.MarkFailure(ModelKey("anthropic", "claude"), FailoverBilling)
+
+	candidates := []FallbackCandidate{
+		makeCandidate("openai", "gpt-4"),
+		makeCandidate("anthropic", "claude"),
+	}
+	_, err := fc.Execute(context.Background(), candidates,
+		func(ctx context.Context, provider, model string) (*LLMResponse, error) {
+			t.Error("should not call any provider (all in cooldown)")
+			return nil, nil
+		})
+
+	var cooldownErr *CooldownExhaustedError
+	if !errors.As(err, &cooldownErr) {
+		t.Fatalf("expected *CooldownExhaustedError, got %T: %v", err, err)
+	}
+
+	waitable := cooldownErr.WaitableCandidates()
+	if len(waitable) != 1 {
+		t.Fatalf("waitable candidates = %d, want 1", len(waitable))
+	}
+	if waitable[0].IdentityKey == "" {
+		t.Error("attempt must carry IdentityKey")
+	}
+	if waitable[0].CooldownState != CooldownStateStandard {
+		t.Errorf("state = %q, want %q", waitable[0].CooldownState, CooldownStateStandard)
+	}
+	if waitable[0].CooldownRemaining <= 0 {
+		t.Errorf("remaining = %v, want > 0", waitable[0].CooldownRemaining)
+	}
+
+	billing := cooldownErr.BillingBlockedCandidates()
+	if len(billing) != 1 {
+		t.Fatalf("billing candidates = %d, want 1", len(billing))
+	}
+	if billing[0].CooldownState != CooldownStateBilling {
+		t.Errorf("state = %q, want %q", billing[0].CooldownState, CooldownStateBilling)
+	}
+
+	// The typed error must still unwrap to *FallbackExhaustedError.
+	var exhausted *FallbackExhaustedError
+	if !errors.As(err, &exhausted) {
+		t.Error("must still unwrap to *FallbackExhaustedError for existing callers")
+	}
+}
+
+// TestFallback_AllSkipped_KeepsExistingErrorWording pins the delegated
+// message: the existing wording must survive so log greps stay valid.
+func TestFallback_AllSkipped_KeepsExistingErrorWording(t *testing.T) {
+	ct := NewCooldownTracker()
+	fc := NewFallbackChain(ct, nil)
+	ct.MarkFailure(ModelKey("openai", "gpt-4"), FailoverRateLimit)
+	ct.MarkFailure(ModelKey("anthropic", "claude"), FailoverBilling)
+
+	_, err := fc.Execute(context.Background(),
+		[]FallbackCandidate{
+			makeCandidate("openai", "gpt-4"),
+			makeCandidate("anthropic", "claude"),
+		},
+		func(ctx context.Context, provider, model string) (*LLMResponse, error) {
+			return nil, nil
+		})
+	if err == nil {
+		t.Fatal("expected error when all in cooldown")
+	}
+	if !strings.Contains(err.Error(), "skipped (cooldown)") {
+		t.Errorf("Error() must preserve the existing wording, got %q", err.Error())
+	}
+}
+
+// TestCooldownExhaustedError_ErrorNeverPanics: a zero-value
+// CooldownExhaustedError must not panic when its message is rendered - the
+// error is constructed from another package too.
+func TestCooldownExhaustedError_ErrorNeverPanics(t *testing.T) {
+	e := NewCooldownExhaustedError(nil)
+	if e.Error() == "" {
+		t.Error("Error() must return a non-empty message")
+	}
+	if e.Unwrap() == nil {
+		t.Error("Unwrap() must return a non-nil inner error")
+	}
+
+	// A nil receiver must be safe too: the helpers are called on a value
+	// that may be absent.
+	var nilErr *CooldownExhaustedError
+	if got := nilErr.WaitableCandidates(); got != nil {
+		t.Errorf("WaitableCandidates() on nil = %v, want nil", got)
+	}
+	if got := nilErr.BillingBlockedCandidates(); got != nil {
+		t.Errorf("BillingBlockedCandidates() on nil = %v, want nil", got)
+	}
+	if _, ok := nilErr.ShortestWaitable(); ok {
+		t.Error("ShortestWaitable() on nil must report no waitable candidate")
+	}
+}
+
+// TestCooldownWaitDuration_ShortestWaitable pins the pkg/providers helper.
+func TestCooldownWaitDuration_ShortestWaitable(t *testing.T) {
+	ce := NewCooldownExhaustedError([]FallbackAttempt{
+		{Provider: "openai", Model: "gpt-4", IdentityKey: "openai/gpt-4", Skipped: true,
+			CooldownState: CooldownStateStandard, CooldownRemaining: 5 * time.Minute},
+		{Provider: "anthropic", Model: "claude", IdentityKey: "anthropic/claude", Skipped: true,
+			CooldownState: CooldownStateStandard, CooldownRemaining: time.Minute},
+		{Provider: "billing", Model: "x", IdentityKey: "billing/x", Skipped: true,
+			CooldownState: CooldownStateBilling, CooldownRemaining: 5 * time.Hour},
+	})
+	if got := CooldownWaitDuration(ce); got != time.Minute {
+		t.Errorf("CooldownWaitDuration = %v, want 1m", got)
+	}
+	if got := CooldownWaitDuration(errors.New("boom")); got != 0 {
+		t.Errorf("CooldownWaitDuration(non-cooldown) = %v, want 0", got)
 	}
 }

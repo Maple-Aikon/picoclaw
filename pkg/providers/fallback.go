@@ -2,6 +2,7 @@ package providers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -48,6 +49,22 @@ type FallbackAttempt struct {
 	Reason   FailoverReason
 	Duration time.Duration
 	Skipped  bool // true if skipped due to cooldown
+
+	// IdentityKey is the candidate's stable config-level identity (the same
+	// key the cooldown tracker is keyed by). It distinguishes aliases and
+	// multi-key configs that share a provider/model pair.
+	IdentityKey string
+
+	// CooldownState is the per-candidate cooldown state, recorded only on
+	// attempts that were skipped because of a cooldown. It is
+	// CooldownStateNone for every other attempt (including rate-limiter
+	// skips, which have a different cause).
+	CooldownState CooldownState
+
+	// CooldownRemaining is how long the candidate stays in the state above.
+	// It is the remaining time FOR CooldownState only - never the max of the
+	// billing and standard expiries (see CooldownTracker.CooldownRemaining).
+	CooldownRemaining time.Duration
 }
 
 // NewFallbackChain creates a new fallback chain with the given cooldown tracker
@@ -153,12 +170,19 @@ func (fc *FallbackChain) ExecuteCandidate(
 		// This allows aliases and multi-key configs to fail over independently.
 		cooldownKey := candidate.StableKey()
 		if !fc.cooldown.IsAvailable(cooldownKey) {
-			remaining := fc.cooldown.CooldownRemaining(cooldownKey)
+			// Record the per-candidate cooldown state so the caller can tell
+			// a waitable standard cooldown apart from a billing disable.
+			// CooldownStateFor reports the state and the remaining time FOR
+			// THAT STATE - CooldownRemaining would mix the two expiries.
+			state, remaining := fc.cooldown.CooldownStateFor(cooldownKey)
 			result.Attempts = append(result.Attempts, FallbackAttempt{
-				Provider: candidate.Provider,
-				Model:    candidate.Model,
-				Skipped:  true,
-				Reason:   FailoverRateLimit,
+				Provider:          candidate.Provider,
+				Model:             candidate.Model,
+				IdentityKey:       cooldownKey,
+				Skipped:           true,
+				Reason:            FailoverRateLimit,
+				CooldownState:     state,
+				CooldownRemaining: remaining,
 				Error: fmt.Errorf(
 					"%s in cooldown (%s remaining)",
 					cooldownKey,
@@ -265,7 +289,10 @@ func (fc *FallbackChain) ExecuteCandidate(
 	}
 
 	// All candidates were skipped (all in cooldown).
-	return nil, &FallbackExhaustedError{Attempts: result.Attempts}
+	// This is the typed cooldown exhaustion: the caller can tell a waitable
+	// standard cooldown apart from a billing disable, and name the candidate
+	// and its remaining time.
+	return nil, NewCooldownExhaustedError(result.Attempts)
 }
 
 // ExecuteImage runs the fallback chain for image/vision requests.
@@ -390,4 +417,109 @@ func (e *FallbackExhaustedError) Error() string {
 		}
 	}
 	return sb.String()
+}
+
+// CooldownExhaustedError indicates that every fallback candidate was skipped
+// because it was in cooldown. It is the typed form of the all-skipped case and
+// carries the PER-CANDIDATE cooldown state on each attempt.
+//
+// There is no aggregate "max remaining" field on purpose: the standard
+// cooldown and the billing disable are two separate pieces of state with
+// separate expiries, and only the standard cooldown is ever waited on. The
+// caller derives what it needs from the attempts via WaitableCandidates,
+// BillingBlockedCandidates and ShortestWaitable.
+//
+// It deliberately holds NO unexported field. An unexported field cannot be
+// set from another package, so a pkg/agent test would build the error with a
+// nil inner error and a delegating Error() would panic. The inner error is
+// derived on demand instead, so it is never nil.
+type CooldownExhaustedError struct {
+	Attempts []FallbackAttempt
+}
+
+// NewCooldownExhaustedError builds a typed cooldown-exhausted error from the
+// attempts recorded by the fallback chain.
+func NewCooldownExhaustedError(attempts []FallbackAttempt) *CooldownExhaustedError {
+	return &CooldownExhaustedError{Attempts: attempts}
+}
+
+// inner derives the underlying aggregate error. It is never nil.
+func (e *CooldownExhaustedError) inner() *FallbackExhaustedError {
+	return &FallbackExhaustedError{Attempts: e.Attempts}
+}
+
+// Error reproduces the existing multi-line attempt listing verbatim by
+// delegating to FallbackExhaustedError.Error(), so existing log greps (e.g.
+// "skipped (cooldown)") stay valid.
+func (e *CooldownExhaustedError) Error() string {
+	return e.inner().Error()
+}
+
+// Unwrap exposes the aggregate error so existing errors.As(err, &exhausted)
+// checks keep passing.
+func (e *CooldownExhaustedError) Unwrap() error {
+	return e.inner()
+}
+
+// WaitableCandidates returns the attempts that are in a standard cooldown and
+// still have time left on it. These are the only candidates worth waiting for.
+func (e *CooldownExhaustedError) WaitableCandidates() []FallbackAttempt {
+	if e == nil {
+		return nil
+	}
+	var out []FallbackAttempt
+	for _, a := range e.Attempts {
+		if a.CooldownState == CooldownStateStandard && a.CooldownRemaining > 0 {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// BillingBlockedCandidates returns the attempts blocked by a billing disable.
+// These are never waited on: a billing disable outlives any turn.
+func (e *CooldownExhaustedError) BillingBlockedCandidates() []FallbackAttempt {
+	if e == nil {
+		return nil
+	}
+	var out []FallbackAttempt
+	for _, a := range e.Attempts {
+		if a.CooldownState == CooldownStateBilling {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// ShortestWaitable returns the waitable candidate with the SHORTEST remaining
+// cooldown, or (FallbackAttempt{}, false) when there is none. This is the
+// single decision point the cooldown-aware retry loop consumes.
+func (e *CooldownExhaustedError) ShortestWaitable() (FallbackAttempt, bool) {
+	waitable := e.WaitableCandidates()
+	if len(waitable) == 0 {
+		return FallbackAttempt{}, false
+	}
+	shortest := waitable[0]
+	for _, a := range waitable[1:] {
+		if a.CooldownRemaining < shortest.CooldownRemaining {
+			shortest = a
+		}
+	}
+	return shortest, true
+}
+
+// CooldownWaitDuration returns the remaining time of the shortest waitable
+// candidate, or 0 when the error is not a cooldown exhaustion (or when no
+// candidate is waitable). It keeps the pkg/providers knowledge inside
+// pkg/providers.
+func CooldownWaitDuration(err error) time.Duration {
+	var ce *CooldownExhaustedError
+	if !errors.As(err, &ce) {
+		return 0
+	}
+	shortest, ok := ce.ShortestWaitable()
+	if !ok {
+		return 0
+	}
+	return shortest.CooldownRemaining
 }
