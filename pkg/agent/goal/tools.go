@@ -609,9 +609,17 @@ func (t *GoalProgressTool) Execute(ctx context.Context, args map[string]any) *to
 	// iterations via the in-context tool result.
 
 	idx := len(g.Progress)
-	summary := fmt.Sprintf("Logged progress entry #%d for session %s.\n\n%s",
-		idx, shortSessionKey(sessionKey), lastEntryRendered(g.Progress[len(g.Progress)-1]))
+	body := lastEntryRendered(g.Progress[len(g.Progress)-1])
 
+	// ------------------------------------------------------------------------
+	// PR3 §R.21: decide the extension outcome FIRST, then write it down.
+	//
+	// The tool result is the source of truth for the seahorse phase-boundary
+	// matcher, so it must describe what ACTUALLY happened to the iteration
+	// cap — not what was attempted. The extension request is therefore made
+	// before the text is assembled, and its outcome decides which notice (if
+	// any) the text carries.
+	//
 	// Phase 12.38 §5 D appended cap-extension lines to the tool result so
 	// the LLM could see what happened to the iteration cap in its history.
 	// Phase 12.40.1 (anh Maple spec, USER.md: hide extend mechanics
@@ -620,27 +628,19 @@ func (t *GoalProgressTool) Execute(ctx context.Context, args map[string]any) *to
 	// 2026-08-02: stale "cap had been reached" → premature complete_goal).
 	// Phase progression is visible via the per-iter compass header
 	// ("Goal phase: open (iter N / total M)"), so the result needs no
-	// cap numbers. The only remaining notice is a cap-free "no further
-	// extension" line when the ceiling is hit, so the LLM does not
-	// re-attempt goal_progress endlessly.
-	if ext := IterationExtenderFromContext(ctx); ext != nil && len(remaining) > 0 {
-		if !ext.CanExtendIterationCap() {
-			// CanExtend=false: at ceiling or otherwise capped. Keep a
-			// cap-free notice so the LLM doesn't re-attempt extend.
-			summary += "\nNo further extension is possible this turn."
-		}
-	}
+	// cap numbers. The only remaining notices are cap-free lines that say
+	// the budget did NOT move, so the LLM does not re-attempt goal_progress
+	// endlessly — and so the matcher can tell a boundary from a non-boundary.
+	// ------------------------------------------------------------------------
+	ext := IterationExtenderFromContext(ctx)
+	var notices []string
 
 	// Phase 12.80 (Goi A): explain what an empty remaining_steps means
 	// for the caller. The progress entry IS recorded - nothing was lost -
 	// but no iteration budget was granted, because the extension is what
 	// "keep working" means in this lifecycle.
 	if noRemainingSteps {
-		summary += "Progress recorded, but no iteration budget was granted: remaining_steps was empty, " +
-			"only a non-empty remaining_steps can extend the cap. " +
-			"To keep working, call goal_progress again with at least one concrete remaining step. " +
-			"If the work is finished, or you need the user to decide/review before continuing, " +
-			"call complete_goal instead (its summary accepts a 'Waiting for X to review Y' message)."
+		notices = append(notices, toolshared.GoalProgressNoBudgetNotice)
 	}
 
 	// Phase 12.23: self-extend the turn's iteration cap so the agent
@@ -672,33 +672,80 @@ func (t *GoalProgressTool) Execute(ctx context.Context, args map[string]any) *to
 	// end of body via FlushPendingExtend. This keeps phase stable
 	// within the iter — the resolver reading `iter >= iterationCap`
 	// still sees CHECKPOINT for the rest of the iter.
-	if ext := IterationExtenderFromContext(ctx); ext != nil {
-		if len(remaining) > 0 && ext.CanExtendIterationCap() {
-			amount := ext.MaxIterationsPerCheckpoint()
-			if amount <= 0 {
-				// Defensive: if the agent's MaxIterations was zeroed out
-				// (misconfig), fall back to the live iterationCap so we
-				// still add *something* rather than no-oping (n<=0 = no-op
-				// per turn_state.go:544).
-				amount = ext.IterationCap()
-			}
-			// Phase 12.24e (anh Maple decision, 2026-07-27): always extend by
-			// MaxIterationsPerCheckpoint at Checkpoint. The previous ceiling-bound
-			// threshold (gap ≤ 3) added complexity without benefit — ExtendIterationCap
-			// already clamps to MaxIterationsCap internally (turn_state.go:591-594),
-			// so a single unconditional ExtendIterationCap(amount, ...) call handles
-			// every case: small gaps clamp to ceiling, large gaps grant full amount,
-			// zero gap is a no-op (CanExtendIterationCap guards above).
-			//
-			// Phase 12.35: switched from synchronous ExtendIterationCap to
-			// RequestExtendIterationCap — deferred-extend semantics keep phase
-			// stable mid-iter.
-			_ = ext.RequestExtendIterationCap(
-				amount,
-				"goal_progress: checkpoint extend by MaxIterationsPerCheckpoint (clamped to ceiling if exceeded)",
-			)
+	switch {
+	case ext == nil:
+		// No iteration extender on the context: the tool ran outside the
+		// agent loop, so no cap could be touched and nothing was
+		// requested. Before PR3 §R.21 this path produced a result text
+		// with NO marker at all, and the matcher read it as a boundary.
+		notices = append(notices, toolshared.GoalProgressNoExtendRequestedNotice)
+	case len(remaining) == 0:
+		// Already covered by the no-budget notice above; no extension is
+		// attempted.
+	case !ext.CanExtendIterationCap():
+		// CanExtend=false: at ceiling or otherwise capped. Keep a
+		// cap-free notice so the LLM doesn't re-attempt extend.
+		notices = append(notices, toolshared.GoalProgressNoExtensionNotice)
+	default:
+		amount := ext.MaxIterationsPerCheckpoint()
+		if amount <= 0 {
+			// Defensive: if the agent's MaxIterations was zeroed out
+			// (misconfig), fall back to the live iterationCap so we
+			// still add *something* rather than no-oping (n<=0 = no-op
+			// per turn_state.go:544).
+			amount = ext.IterationCap()
+		}
+		if amount <= 0 {
+			// Still zero: the runtime rejects n <= 0 (turn_state.go:738),
+			// so no extension can be requested at all. Say exactly that
+			// instead of silently producing a text that looks like a
+			// boundary.
+			notices = append(notices, toolshared.GoalProgressNoExtendRequestedNotice)
+			break
+		}
+		// Phase 12.24e (anh Maple decision, 2026-07-27): always extend by
+		// MaxIterationsPerCheckpoint at Checkpoint. The previous ceiling-bound
+		// threshold (gap ≤ 3) added complexity without benefit — ExtendIterationCap
+		// already clamps to MaxIterationsCap internally (turn_state.go:591-594),
+		// so a single unconditional ExtendIterationCap(amount, ...) call handles
+		// every case: small gaps clamp to ceiling, large gaps grant full amount,
+		// zero gap is a no-op (CanExtendIterationCap guards above).
+		//
+		// Phase 12.35: switched from synchronous ExtendIterationCap to
+		// RequestExtendIterationCap — deferred-extend semantics keep phase
+		// stable mid-iter.
+		//
+		// PR3 §R.21: the RESULT of the request decides the notice. The
+		// request is refused when the cap sits at the absolute ceiling
+		// (turn_state.go:734) — in that case no extension happened and
+		// the text must say so.
+		if !ext.RequestExtendIterationCap(
+			amount,
+			"goal_progress: checkpoint extend by MaxIterationsPerCheckpoint (clamped to ceiling if exceeded)",
+		) {
+			notices = append(notices, toolshared.GoalProgressNoExtensionNotice)
 		}
 	}
+
+	// PR3 §R.20: the success prefix and the "no extension" notices live in
+	// pkg/tools/shared so the producer and the seahorse matcher read the
+	// SAME strings.
+	//
+	// PR3 §R.21: the notices go BEFORE the progress body, not after it.
+	// Tool results are truncated from the END when they exceed
+	// max_tool_result_length (production config: 5000 chars — 61 of the
+	// 464 goal_progress rows on the live DB are truncated), so a notice
+	// written at the end could be cut away and the row would look exactly
+	// like a boundary. The header + notices stay far below the limit, so
+	// they always survive. Without a notice the text is byte-for-byte what
+	// it was before.
+	summary := fmt.Sprintf("%s%d for session %s.",
+		toolshared.GoalProgressSuccessPrefix,
+		idx, shortSessionKey(sessionKey))
+	if len(notices) > 0 {
+		summary += "\n" + strings.Join(notices, "\n")
+	}
+	summary += "\n\n" + body
 
 	return &toolshared.ToolResult{ForLLM: summary}
 }

@@ -1427,3 +1427,181 @@ func TestCompleteGoalDescription_TerminalWarning(t *testing.T) {
 		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// PR3 §R.20 — the producer/matcher contract.
+//
+// The seahorse phase-boundary detector reads persisted goal_progress
+// tool_result rows back and decides where a goal phase ended. It does that
+// by matching the tool_result TEXT against
+// toolshared.IsGoalProgressPhaseBoundary.
+//
+// These tests run the REAL tool and assert the produced text matches that
+// predicate, so producer and matcher can never drift apart.
+// ---------------------------------------------------------------------------
+
+// goalProgressResultText runs the goal_progress tool and returns the text it
+// writes into the tool result.
+func goalProgressResultText(t *testing.T, ws, sessionKey string, ext *fakeExtender, args map[string]any) string {
+	t.Helper()
+	ctx := ctxWithSession(sessionKey, "agent")
+	if res := NewSetGoalTool(ws).Execute(ctx, map[string]any{
+		"name":             "n",
+		"objective":        "o",
+		"success_criteria": []string{"c"},
+	}); res.IsError {
+		t.Fatalf("set_goal: %v", res.Err)
+	}
+	if ext != nil {
+		ctx = WithIterationExtender(ctx, ext)
+	}
+	res := NewGoalProgressTool(ws).Execute(ctx, args)
+	if res.IsError {
+		t.Fatalf("goal_progress failed: %v (forLLM=%q)", res.Err, res.ForLLM)
+	}
+	return res.ForLLM
+}
+
+// TestGoalProgressTool_ResultTextIsPhaseBoundaryOnExtend: the happy path —
+// the call succeeded and the cap was extended — must be recognised as a
+// phase boundary by the matcher.
+func TestGoalProgressTool_ResultTextIsPhaseBoundaryOnExtend(t *testing.T) {
+	ws := tempWorkspace(t)
+	ext := &fakeExtender{remaining: 1, canExtend: true}
+	text := goalProgressResultText(t, ws, "sess-boundary-extend", ext, map[string]any{
+		"completed_steps": []string{"write code"},
+		"remaining_steps": []string{"run tests"},
+		"next_action":     "run tests",
+	})
+
+	if !strings.HasPrefix(text, toolshared.GoalProgressSuccessPrefix+"1 for session ") {
+		t.Errorf("tool result %q does not start with the success prefix + entry number", text)
+	}
+	if !toolshared.IsGoalProgressPhaseBoundary(text) {
+		t.Errorf("tool result %q is not recognised as a phase boundary", text)
+	}
+}
+
+// TestGoalProgressTool_ResultTextIsNotPhaseBoundaryWithoutExtend: the call
+// succeeded but the cap could NOT be extended (ceiling reached) — the phase
+// stays CHECKPOINT, so the matcher must reject it.
+func TestGoalProgressTool_ResultTextIsNotPhaseBoundaryWithoutExtend(t *testing.T) {
+	ws := tempWorkspace(t)
+	ext := &fakeExtender{remaining: 1, canExtend: false}
+	text := goalProgressResultText(t, ws, "sess-boundary-noextend", ext, map[string]any{
+		"completed_steps": []string{"write code"},
+		"remaining_steps": []string{"run tests"},
+		"next_action":     "run tests",
+	})
+
+	// PR3 §R.21: the notice is written BEFORE the progress body, so the
+	// assertion is a Contains, not a HasSuffix.
+	if !strings.Contains(text, toolshared.GoalProgressNoExtensionNotice) {
+		t.Errorf("tool result %q does not carry the no-extension notice", text)
+	}
+	if toolshared.IsGoalProgressPhaseBoundary(text) {
+		t.Errorf("tool result %q must not be recognised as a phase boundary", text)
+	}
+}
+
+// TestGoalProgressTool_ResultTextIsNotPhaseBoundaryWithoutBudget:
+// remaining_steps was empty, so no budget was granted — again not a
+// boundary.
+func TestGoalProgressTool_ResultTextIsNotPhaseBoundaryWithoutBudget(t *testing.T) {
+	ws := tempWorkspace(t)
+	ext := &fakeExtender{remaining: 1, canExtend: true}
+	text := goalProgressResultText(t, ws, "sess-boundary-nobudget", ext, map[string]any{
+		"completed_steps": []string{"write code"},
+		"next_action":     "wait for review",
+	})
+
+	if !strings.Contains(text, toolshared.GoalProgressNoBudgetNotice) {
+		t.Errorf("tool result %q does not carry the no-budget notice", text)
+	}
+	if toolshared.IsGoalProgressPhaseBoundary(text) {
+		t.Errorf("tool result %q must not be recognised as a phase boundary", text)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// PR3 §R.21 — the producer must tell the truth in EVERY no-extension path.
+//
+// A goal_progress call that did NOT extend the iteration cap must carry a
+// notice, because the seahorse matcher reads that text to decide where a
+// goal phase ended. A call that extends is the only boundary.
+//
+// Two paths used to extend the text with NO notice at all:
+//   - no iteration extender on the context (the tool was invoked outside
+//     the agent loop, so no cap could be touched);
+//   - an extender that says "you may extend" but hands out a zero amount,
+//     which RequestExtendIterationCap rejects (n <= 0).
+// Both were classified as boundaries by the matcher — the conversation was
+// cut at a point where the phase had NOT ended.
+// ---------------------------------------------------------------------------
+
+// TestGoalProgressTool_ResultTextIsNotPhaseBoundaryWithoutExtender: no
+// extender on the context means no cap extension could happen.
+func TestGoalProgressTool_ResultTextIsNotPhaseBoundaryWithoutExtender(t *testing.T) {
+	ws := tempWorkspace(t)
+	text := goalProgressResultText(t, ws, "sess-boundary-noextender", nil, map[string]any{
+		"completed_steps": []string{"write code"},
+		"remaining_steps": []string{"run tests"},
+		"next_action":     "run tests",
+	})
+
+	if !strings.Contains(text, toolshared.GoalProgressNoExtendRequestedNotice) {
+		t.Errorf("tool result %q does not carry the no-extend-requested notice", text)
+	}
+	if toolshared.IsGoalProgressPhaseBoundary(text) {
+		t.Errorf("tool result %q must not be recognised as a phase boundary", text)
+	}
+}
+
+// TestGoalProgressTool_ResultTextIsNotPhaseBoundaryWithZeroExtensionAmount:
+// the extender allows an extension but hands out a zero amount, which the
+// runtime rejects (n <= 0) — so no extension happens.
+func TestGoalProgressTool_ResultTextIsNotPhaseBoundaryWithZeroExtensionAmount(t *testing.T) {
+	ws := tempWorkspace(t)
+	// maxPerCheck/iterCap of -1 make both amount sources non-positive.
+	ext := &fakeExtender{remaining: 1, canExtend: true, maxPerCheck: -1, iterCap: -1}
+	text := goalProgressResultText(t, ws, "sess-boundary-zeroamount", ext, map[string]any{
+		"completed_steps": []string{"write code"},
+		"remaining_steps": []string{"run tests"},
+		"next_action":     "run tests",
+	})
+
+	if !strings.Contains(text, toolshared.GoalProgressNoExtendRequestedNotice) {
+		t.Errorf("tool result %q does not carry the no-extend-requested notice", text)
+	}
+	if toolshared.IsGoalProgressPhaseBoundary(text) {
+		t.Errorf("tool result %q must not be recognised as a phase boundary", text)
+	}
+}
+
+// TestGoalProgressTool_NoticePrecedesBody pins the placement invariant.
+//
+// Tool results are truncated from the END when they exceed
+// max_tool_result_length (production config: 5000 chars — measured on the
+// live DB, 61 of 464 goal_progress rows are truncated). A notice written
+// AFTER the progress body would be cut away, and the row would then look
+// exactly like a boundary. The notice must therefore sit BEFORE the body.
+func TestGoalProgressTool_NoticePrecedesBody(t *testing.T) {
+	ws := tempWorkspace(t)
+	ext := &fakeExtender{remaining: 1, canExtend: false}
+	text := goalProgressResultText(t, ws, "sess-boundary-noticeposition", ext, map[string]any{
+		"completed_steps": []string{"write code"},
+		"remaining_steps": []string{"run tests"},
+		"next_action":     "run tests",
+	})
+
+	noticeAt := strings.Index(text, toolshared.GoalProgressNoExtensionNotice)
+	bodyAt := strings.Index(text, "### Progress ")
+	switch {
+	case noticeAt < 0:
+		t.Fatalf("tool result %q does not carry the no-extension notice", text)
+	case bodyAt < 0:
+		t.Fatalf("tool result %q does not carry the rendered progress body", text)
+	case noticeAt > bodyAt:
+		t.Errorf("the notice must precede the progress body (truncation cuts the end): %q", text)
+	}
+}
