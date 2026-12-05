@@ -162,6 +162,7 @@ func IsGoalProgressPhaseBoundary(text string) bool {
 	}
 	return true
 }
+
 // HasNoticeOutsideProducerRegion reports whether the text carries one of
 // the three notices OUTSIDE the producer-controlled region.
 //

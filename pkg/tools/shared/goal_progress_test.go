@@ -185,6 +185,7 @@ func TestGoalProgressNoticesHaveNoLeadingNewline(t *testing.T) {
 		}
 	}
 }
+
 // TestGoalProgressProducerRegion pins where the producer-controlled region
 // ends.
 //
