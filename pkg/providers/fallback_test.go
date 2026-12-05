@@ -819,3 +819,142 @@ func TestCooldownWaitDuration_ShortestWaitable(t *testing.T) {
 		t.Errorf("CooldownWaitDuration(non-cooldown) = %v, want 0", got)
 	}
 }
+
+// TestFallback_ShortestWaitableCandidateIsActuallyAttemptedFirst is the
+// END-TO-END proof of D1: after the wait, the candidate with the SHORTEST
+// waitable cooldown is really the first one the chain calls.
+//
+// The configuration order is deliberately AGAINST the expected outcome: the
+// long-cooldown candidate is configured FIRST and the short-cooldown one
+// second. If the chain simply walked the configuration order, the long
+// candidate would be attempted first (or, while it is still in cooldown,
+// the short one would still be skipped).
+//
+// The mechanism that makes D1 work without any reordering API is the
+// per-candidate cooldown skip: while the long candidate is still in
+// cooldown it is skipped, so the short candidate - whose cooldown has just
+// expired - is the first one actually invoked.
+//
+// The clock is a fake (nowFunc), so the cooldown expiry is deterministic and
+// nothing is slept.
+func TestFallback_ShortestWaitableCandidateIsActuallyAttemptedFirst(t *testing.T) {
+	now := time.Now()
+	ct, current := newTestTracker(now)
+	chain := NewFallbackChain(ct, nil)
+
+	// Config order: LONG first, SHORT second.
+	const longKey = "anthropic/claude-opus"
+	const shortKey = "openai/gpt-4"
+	candidates := []FallbackCandidate{
+		{Provider: "anthropic", Model: "claude-opus", IdentityKey: longKey},
+		{Provider: "openai", Model: "gpt-4", IdentityKey: shortKey},
+	}
+
+	// One failure => 60s standard cooldown (1st tier).
+	ct.MarkFailure(longKey, FailoverRateLimit)
+	// Two failures => 300s standard cooldown (2nd tier).
+	ct.MarkFailure(longKey, FailoverRateLimit)
+	// One failure => 60s standard cooldown (1st tier): the SHORTEST.
+	ct.MarkFailure(shortKey, FailoverRateLimit)
+
+	// Attempt 1: both candidates are in cooldown => typed cooldown error.
+	_, err := chain.ExecuteCandidate(
+		context.Background(),
+		candidates,
+		func(ctx context.Context, c FallbackCandidate) (*LLMResponse, error) {
+			return nil, errors.New("must not be called while every candidate is in cooldown")
+		},
+	)
+	var ce *CooldownExhaustedError
+	if !errors.As(err, &ce) {
+		t.Fatalf("expected a typed cooldown error, got %T: %v", err, err)
+	}
+	shortest, ok := ce.ShortestWaitable()
+	if !ok {
+		t.Fatal("expected a waitable candidate")
+	}
+	if shortest.IdentityKey != shortKey {
+		t.Fatalf("shortest waitable = %q, want %q", shortest.IdentityKey, shortKey)
+	}
+
+	// The wait ends: the short cooldown (60s) has expired, the long one
+	// (300s) has not. This is exactly the state the cooldown-aware wait
+	// produces when it sleeps for the shortest waitable candidate.
+	*current = now.Add(61 * time.Second)
+
+	// Attempt 2: the chain must now CALL the short candidate.
+	var called []string
+	result, err := chain.ExecuteCandidate(
+		context.Background(),
+		candidates,
+		func(ctx context.Context, c FallbackCandidate) (*LLMResponse, error) {
+			called = append(called, c.IdentityKey)
+			return &LLMResponse{Content: "ok"}, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(called) != 1 {
+		t.Fatalf("called = %v, want exactly one candidate", called)
+	}
+	if called[0] != shortKey {
+		t.Errorf("first candidate called = %q, want %q (the shortest waitable one)",
+			called[0], shortKey)
+	}
+	if result.IdentityKey != shortKey {
+		t.Errorf("result identity = %q, want %q", result.IdentityKey, shortKey)
+	}
+}
+
+// TestFallback_StillCooldownCandidateIsSkippedWhileAnotherExpires is the
+// companion control: it proves the previous test is not passing by accident.
+//
+// Here the candidate that expires FIRST is configured SECOND, so the first
+// configured candidate is still in cooldown when the chain runs. It must be
+// SKIPPED (not called), and the expired one must be the one called.
+func TestFallback_StillCooldownCandidateIsSkippedWhileAnotherExpires(t *testing.T) {
+	now := time.Now()
+	ct, current := newTestTracker(now)
+	chain := NewFallbackChain(ct, nil)
+
+	const shortKey = "openai/gpt-4"
+	const longKey = "anthropic/claude-opus"
+	candidates := []FallbackCandidate{
+		{Provider: "anthropic", Model: "claude-opus", IdentityKey: longKey},
+		{Provider: "openai", Model: "gpt-4", IdentityKey: shortKey},
+	}
+
+	ct.MarkFailure(longKey, FailoverRateLimit)
+	ct.MarkFailure(longKey, FailoverRateLimit)
+	ct.MarkFailure(shortKey, FailoverRateLimit)
+
+	*current = now.Add(61 * time.Second)
+
+	var called []string
+	result, err := chain.ExecuteCandidate(
+		context.Background(),
+		candidates,
+		func(ctx context.Context, c FallbackCandidate) (*LLMResponse, error) {
+			called = append(called, c.IdentityKey)
+			return &LLMResponse{Content: "ok"}, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(called) != 1 || called[0] != shortKey {
+		t.Errorf("called = %v, want exactly [%s]", called, shortKey)
+	}
+	// The still-cooling candidate must be recorded as SKIPPED, so the
+	// caller can see why it was not attempted.
+	var sawSkipped bool
+	for _, a := range result.Attempts {
+		if a.IdentityKey == longKey && a.Skipped {
+			sawSkipped = true
+		}
+	}
+	if !sawSkipped {
+		t.Errorf("the still-cooling candidate %q must be recorded as skipped", longKey)
+	}
+}
