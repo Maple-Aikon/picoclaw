@@ -84,6 +84,17 @@ type LLMRetryPayload struct {
 	Reason     string
 	Error      string
 	Backoff    time.Duration
+
+	// CooldownWait is true when this retry is a COOLDOWN-AWARE wait: every
+	// fallback candidate was skipped because it was in cooldown, and the
+	// turn waited for the shortest waitable one to expire. Such a wait uses
+	// its own budget (cooldownWaitBudget), NOT the transient retry budget.
+	CooldownWait bool
+
+	// CooldownCandidate is the stable identity key of the candidate the
+	// cooldown wait was sized for (the shortest waitable one). Empty when
+	// CooldownWait is false.
+	CooldownCandidate string
 }
 
 // LLMReplayAttemptPayload describes a single bounded same-iteration replay of

@@ -144,7 +144,9 @@ type SubTurnConfig struct {
 
 	// Timeout is the maximum duration for this SubTurn.
 	// If the SubTurn runs longer than this, it will be canceled.
-	// Default is 5 minutes (defaultSubTurnTimeout) if not specified.
+	// When unset, the default is resolved at spawn time from
+	// agents.defaults.subturn.default_timeout_minutes, falling back to
+	// defaultSubTurnTimeout when that config value is not set.
 	Timeout time.Duration
 
 	// MaxContextRunes limits the context size (in runes) passed to the SubTurn.

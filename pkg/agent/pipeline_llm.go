@@ -16,6 +16,23 @@ import (
 	"github.com/sipeed/picoclaw/pkg/providers"
 )
 
+const (
+	// cooldownWaitBudget is the maximum number of cooldown waits a single
+	// turn may perform. It is INDEPENDENT of the generic transient retry
+	// budget (max_llm_retries): the transient budget is a few seconds of
+	// backoff, which can never outlast the 60s first standard cooldown.
+	cooldownWaitBudget = 2
+
+	// cooldownWaitCeiling caps the CUMULATIVE cooldown wait of one turn when
+	// the turn context has no deadline. It is a TOTAL, not a per-wait
+	// budget: two waits of 30 minutes each must not add up to an hour.
+	cooldownWaitCeiling = 30 * time.Minute
+
+	// cooldownGracePeriod is added after a cooldown expires so the wall
+	// clock and the cooldown clock cannot race at the boundary.
+	cooldownGracePeriod = 2 * time.Second
+)
+
 // CallLLM performs an LLM call with fallback support, hook invocation, and retry logic.
 // It handles PreLLM setup, the actual LLM invocation with retry, and AfterLLM processing.
 // Returns Control indicating what the coordinator should do next.
@@ -215,6 +232,11 @@ func (p *Pipeline) CallLLM(
 	if backoffSecs <= 0 {
 		backoffSecs = 2
 	}
+	// The cooldown wait budget is INDEPENDENT of the transient retry budget
+	// below, so it lives outside the loop. It carries its own wait counter
+	// and its own cumulative wait time (the 30-minute ceiling is a TOTAL
+	// for the turn, not a per-wait allowance).
+	cooldownState := &cooldownWaitState{}
 	for retry := 0; retry <= maxRetries; retry++ {
 		// Phase 12.30: log LLM call start. Combined with the
 		// transient-retry loop below to expose attempt index for
@@ -311,6 +333,55 @@ func (p *Pipeline) CallLLM(
 			strings.Contains(errMsg, "invalidparameter") ||
 			strings.Contains(errMsg, "prompt is too long") ||
 			strings.Contains(errMsg, "request too large"))
+
+		// Cooldown-aware wait, evaluated BEFORE the generic transient branch.
+		//
+		// The generic transient path would classify a typed cooldown
+		// exhaustion as "rate_limit" and retry it after 2s/4s of backoff -
+		// which can never outlast the 60s first standard cooldown, so the
+		// error would be swallowed and the turn would give up. The cooldown
+		// branch owns that case with its own budget.
+		//
+		// A billing-blocked candidate set reaches this point with ok=false
+		// (billing is never waitable) and therefore falls through to the
+		// typed error below: fail fast, no multi-hour sleep.
+		if cdWait, cdKey, cdOk := cooldownAwareWait(turnCtx, err, cooldownState); cdOk {
+			cooldownState.waits++
+			cooldownState.waited += cdWait
+			al.emitEvent(
+				runtimeevents.KindAgentLLMRetry,
+				ts.eventMeta("runTurn", "turn.llm.retry"),
+				LLMRetryPayload{
+					Attempt:           cooldownState.waits,
+					MaxRetries:        cooldownWaitBudget,
+					Reason:            "cooldown",
+					Error:             err.Error(),
+					Backoff:           cdWait,
+					CooldownWait:      true,
+					CooldownCandidate: cdKey,
+				},
+			)
+			logger.WarnCF("agent", "All fallback candidates in cooldown, waiting for the shortest one to expire", map[string]any{
+				"error":     err.Error(),
+				"candidate": cdKey,
+				"wait":      cdWait.String(),
+				"waits":     cooldownState.waits,
+				"waited":    cooldownState.waited.String(),
+			})
+			if sleepErr := sleepWithContext(turnCtx, cdWait); sleepErr != nil {
+				if ts.hardAbortRequested() {
+					_ = ts.requestHardAbort()
+					return ControlBreak, nil
+				}
+				// Keep the typed cooldown error reachable through errors.As
+				// while still reporting the interruption.
+				err = &cooldownWaitAbortedError{waitErr: sleepErr, cooldownErr: err}
+				break
+			}
+			// A cooldown wait must NOT consume a transient attempt slot.
+			retry = retryCounterAfterCooldownWait(retry)
+			continue
+		}
 
 		if isTransientError && retry < maxRetries {
 			backoff := time.Duration(retry+1) * time.Duration(backoffSecs) * time.Second
@@ -1041,8 +1112,140 @@ func providerForFallbackCandidate(
 	return activeProvider, nil
 }
 
+// cooldownWaitState tracks the cooldown-wait budget of a single turn.
+//
+// The cooldown budget is deliberately INDEPENDENT of the transient retry
+// budget (max_llm_retries): the transient budget is a couple of seconds of
+// backoff, which can never outlast the 60s first standard cooldown. This
+// state therefore carries its own wait counter AND its own cumulative wait
+// time, so that the ceiling is a TOTAL for the turn rather than a per-wait
+// allowance.
+type cooldownWaitState struct {
+	// waits is the number of cooldown waits already performed this turn.
+	waits int
+	// waited is the cumulative time already spent waiting this turn.
+	waited time.Duration
+}
+
+// cooldownAwareWait decides whether err justifies a cooldown wait, and how
+// long that wait may be.
+//
+// It returns (wait, candidateKey, true) only when ALL of the following hold:
+//
+//   - err is a *providers.CooldownExhaustedError (every fallback candidate
+//     was skipped because it was in cooldown);
+//   - the cooldown wait budget still has a slot left;
+//   - at least one candidate is in a WAITABLE standard cooldown. A billing
+//     disable is NEVER waited on: it is an operator-level condition that
+//     outlives any turn, so a billing-only set fails fast.
+//
+// The returned wait covers the cooldown expiry PLUS the grace period, and it
+// is capped so that the CUMULATIVE wait of the turn stays within
+// cooldownWaitCeiling and within the turn's own deadline.
+//
+// The cap is a REFUSAL, not a partial wait: if the cooldown expiry plus the
+// grace does not fit, the wait is refused entirely. Sleeping only part of
+// the cooldown and then retrying would re-enter the very same all-skipped
+// state, so it is strictly worse than failing fast with the typed error.
+func cooldownAwareWait(
+	ctx context.Context,
+	err error,
+	st *cooldownWaitState,
+) (time.Duration, string, bool) {
+	if err == nil || st == nil {
+		return 0, "", false
+	}
+
+	var ce *providers.CooldownExhaustedError
+	if !errors.As(err, &ce) {
+		return 0, "", false
+	}
+
+	// The cooldown budget is exhausted.
+	if st.waits >= cooldownWaitBudget {
+		return 0, "", false
+	}
+
+	// No waitable standard cooldown: billing-only (or nothing waitable).
+	shortest, ok := ce.ShortestWaitable()
+	if !ok {
+		return 0, "", false
+	}
+	if shortest.CooldownRemaining <= 0 {
+		return 0, "", false
+	}
+
+	// The grace period is part of the wait and must fit in the same budget.
+	total := shortest.CooldownRemaining + cooldownGracePeriod
+
+	// Cap 1: the cumulative ceiling for the whole turn.
+	ceilingLeft := cooldownWaitCeiling - st.waited
+	if ceilingLeft <= 0 || total > ceilingLeft {
+		return 0, "", false
+	}
+
+	// Cap 2: the turn's own deadline.
+	if dl, hasDeadline := ctx.Deadline(); hasDeadline {
+		deadlineLeft := time.Until(dl)
+		if deadlineLeft <= 0 || total > deadlineLeft {
+			return 0, "", false
+		}
+	}
+
+	return total, shortest.IdentityKey, true
+}
+
+// retryCounterAfterCooldownWait returns the retry counter for the next loop
+// iteration after a cooldown wait.
+//
+// The retry loop is `for retry := 0; retry <= maxRetries; retry++`, so a
+// `continue` inside it consumes one transient attempt slot. That would make
+// the two budgets COUPLED: two cooldown waits would eat two of the three
+// transient slots (maxRetries=2) and silently disable the generic transient
+// retry. Decrementing the counter here cancels the loop's post-statement
+// increment, so a cooldown wait consumes NO transient slot and the transient
+// attempt budget stays exactly maxRetries+1.
+//
+// This function is the single source of truth for that arithmetic.
+func retryCounterAfterCooldownWait(retry int) int {
+	return retry - 1
+}
+
+// cooldownWaitAbortedError reports that a cooldown wait was interrupted (the
+// turn context ended while sleeping) while carrying the original typed
+// cooldown error.
+//
+// It unwraps to BOTH errors, so errors.Is(err, context.Canceled) keeps
+// working AND errors.As(err, &cooldownErr) still finds the typed
+// *providers.CooldownExhaustedError. Replacing the cooldown error with the
+// sleep error would lose the information about WHICH candidate was in
+// cooldown and for how long.
+type cooldownWaitAbortedError struct {
+	waitErr     error
+	cooldownErr error
+}
+
+func (e *cooldownWaitAbortedError) Error() string {
+	return fmt.Sprintf("cooldown wait aborted (%v): %v", e.waitErr, e.cooldownErr)
+}
+
+// Unwrap exposes both the interruption and the typed cooldown error.
+func (e *cooldownWaitAbortedError) Unwrap() []error {
+	return []error{e.waitErr, e.cooldownErr}
+}
+
 func transientLLMRetryReason(err error) (string, bool) {
 	if err == nil {
+		return "", false
+	}
+
+	// A typed cooldown exhaustion is owned by the cooldown-aware wait, NOT by
+	// this path. The generic backoff is a couple of seconds and can never
+	// outlast a standard cooldown (60s and up), so letting it fall through
+	// to the string matching below would burn the transient budget and then
+	// give up.
+	var cooldownErr *providers.CooldownExhaustedError
+	if errors.As(err, &cooldownErr) {
 		return "", false
 	}
 
