@@ -2,9 +2,21 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
+	"time"
 )
+
+// maxSpawnTimeoutMinutes is the upper bound of the optional per-spawn
+// timeout_minutes argument.
+//
+// The ceiling matches the highest standard cooldown tier that is still
+// waitable (25 minutes) plus headroom, and it stays within the plan's
+// locked constraint that the default sub-turn timeout must not be raised
+// above 30 minutes.
+const maxSpawnTimeoutMinutes = 30
 
 type SpawnTool struct {
 	spawner        SubTurnSpawner
@@ -57,6 +69,12 @@ func (t *SpawnTool) Parameters() map[string]any {
 				"type":        "string",
 				"description": "Optional target agent ID to delegate the task to",
 			},
+			"timeout_minutes": map[string]any{
+				"type":        "integer",
+				"description": "Optional hard timeout for this subagent, in minutes (1-30). Use a value SHORTER than the configured default to force early completion. Omit to use the configured default (agents.defaults.subturn.default_timeout_minutes).",
+				"minimum":     1,
+				"maximum":     30,
+			},
 		},
 		"required": []string{"task"},
 	}
@@ -100,6 +118,37 @@ func (t *SpawnTool) execute(
 	}
 	targetAgentID := strings.TrimSpace(agentID)
 
+	// Parse the optional per-spawn timeout.
+	//
+	// 0 means "use the configured default" (agents.defaults.subturn.default_timeout_minutes,
+	// resolved at spawn time by the agent layer), so the argument is only
+	// applied when it is present AND valid.
+	timeoutMinutes := 0
+	if raw, present := args["timeout_minutes"]; present {
+		switch v := raw.(type) {
+		case float64:
+			if v != math.Trunc(v) {
+				return ErrorResult("timeout_minutes must be an integer number of minutes")
+			}
+			timeoutMinutes = int(v)
+		case int:
+			timeoutMinutes = v
+		case int64:
+			timeoutMinutes = int(v)
+		case json.Number:
+			n, err := v.Int64()
+			if err != nil {
+				return ErrorResult(fmt.Sprintf("timeout_minutes must be an integer number of minutes, got %q", v.String()))
+			}
+			timeoutMinutes = int(n)
+		default:
+			return ErrorResult(fmt.Sprintf("timeout_minutes must be an integer number of minutes, got %T", raw))
+		}
+		if timeoutMinutes < 1 || timeoutMinutes > maxSpawnTimeoutMinutes {
+			return ErrorResult(fmt.Sprintf("timeout_minutes must be between 1 and %d, got %d", maxSpawnTimeoutMinutes, timeoutMinutes))
+		}
+	}
+
 	// Check allowlist if targeting a specific agent
 	if targetAgentID != "" && t.allowlistCheck != nil {
 		if !t.allowlistCheck(targetAgentID) {
@@ -138,6 +187,9 @@ Task: %s`,
 				Async:         true, // Async execution
 				Critical:      true, // Background spawn should survive parent turn completion
 				TargetAgentID: targetAgentID,
+				// 0 means "use the configured default", which the agent layer
+				// resolves from agents.defaults.subturn.default_timeout_minutes.
+				Timeout: time.Duration(timeoutMinutes) * time.Minute,
 			})
 			if err != nil {
 				result = ErrorResult(fmt.Sprintf("Spawn failed: %v", err)).WithError(err)

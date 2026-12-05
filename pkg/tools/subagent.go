@@ -25,7 +25,7 @@ type SubTurnConfig struct {
 	Temperature        float64
 	Async              bool          // true for async (spawn), false for sync (subagent)
 	Critical           bool          // continue running after parent finishes gracefully
-	Timeout            time.Duration // 0 = use default (5 minutes)
+	Timeout            time.Duration // 0 = use the configured default (agents.defaults.subturn.default_timeout_minutes, falling back to the built-in default when unset)
 	MaxContextRunes    int           // 0 = auto, -1 = no limit, >0 = explicit limit
 	ActualSystemPrompt string
 	InitialMessages    []providers.Message
