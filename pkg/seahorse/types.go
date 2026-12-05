@@ -14,6 +14,9 @@ type SummaryKind string
 const (
 	SummaryKindLeaf      SummaryKind = "leaf"
 	SummaryKindCondensed SummaryKind = "condensed"
+	// SummaryKindPhase marks a summary that replaces one goal-phase
+	// segment of a conversation (PR3 §R.15 / §R.20.3).
+	SummaryKindPhase SummaryKind = "phase"
 )
 
 // Message represents a single chat message with role and content.
