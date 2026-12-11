@@ -1109,6 +1109,24 @@ func (ts *turnState) gracefulInterruptRequested() (bool, string) {
 	return ts.gracefulInterrupt && !ts.gracefulTerminalUsed, ts.gracefulInterruptHint
 }
 
+// interruptEverRequested reports whether a graceful interrupt was requested
+// at any point in this turn.
+//
+// Unlike gracefulInterruptRequested() it is NOT consumed by
+// markGracefulTerminalUsed(), so the hint stays available to the
+// recovery-rebuild path (pipeline_llm.go) within the same turn.
+//
+// Root cause RC1: interruptHintMessage() used to discard the boolean
+// returned by gracefulInterruptRequested() and therefore ALWAYS produced a
+// non-empty "Interrupt requested. ..." instruction. The recovery-rebuild
+// path appended it to the wire on every retry, so the model read a
+// user-role instruction that no user ever sent.
+func (ts *turnState) interruptEverRequested() (bool, string) {
+	ts.mu.RLock()
+	defer ts.mu.RUnlock()
+	return ts.gracefulInterrupt, ts.gracefulInterruptHint
+}
+
 func (ts *turnState) markGracefulTerminalUsed() {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
@@ -1294,8 +1312,19 @@ func normalizeMessageForComparison(msg providers.Message) providers.Message {
 	return msg
 }
 
+// interruptHintMessage returns the user-role instruction that tells the
+// model an interrupt was requested.
+//
+// Contract (root cause RC1 fix): the returned message has Content == ""
+// IFF no graceful interrupt was ever requested in this turn. Every call
+// site MUST check `msg.Content != ""` before appending it to the wire —
+// otherwise a zero-value providers.Message{} (empty role + empty content)
+// leaks onto the wire.
 func (ts *turnState) interruptHintMessage() providers.Message {
-	_, hint := ts.gracefulInterruptRequested()
+	requested, hint := ts.interruptEverRequested()
+	if !requested {
+		return providers.Message{} // zero-value: caller must check Content == ""
+	}
 	content := "Interrupt requested. Stop scheduling tools and provide a short final summary."
 	if hint != "" {
 		content += "\n\nInterrupt hint: " + hint

@@ -89,9 +89,14 @@ func (p *Pipeline) CallLLM(
 
 	exec.callMessages = exec.messages
 	if exec.gracefulTerminal {
-		exec.callMessages = append(append([]providers.Message(nil), exec.messages...), ts.interruptHintMessage())
+		// Side-effects below MUST stay OUTSIDE the `msg.Content != ""` guard:
+		// they are unconditional consequences of a graceful terminal, not of
+		// the hint message existing.
 		exec.providerToolDefs = nil
 		ts.markGracefulTerminalUsed()
+		if msg := ts.interruptHintMessage(); msg.Content != "" {
+			exec.callMessages = append(append([]providers.Message(nil), exec.messages...), msg)
+		}
 	}
 	// Phase 12.8: removed the legacy Tier 3 force-wrap (toolLimitHintMessage +
 	// providerToolDefs=nil) that fired on RemainingIterations() <= 0. The
@@ -496,7 +501,9 @@ func (p *Pipeline) CallLLM(
 				func(trimmedHistory []providers.Message) []providers.Message {
 					rebuilt := buildMessages(trimmedHistory)
 					if exec.gracefulTerminal {
-						return append(append([]providers.Message(nil), rebuilt...), ts.interruptHintMessage())
+						if msg := ts.interruptHintMessage(); msg.Content != "" {
+							return append(append([]providers.Message(nil), rebuilt...), msg)
+						}
 					}
 					return rebuilt
 				},
@@ -509,7 +516,9 @@ func (p *Pipeline) CallLLM(
 			exec.currentTurnStart = len(exec.messages) - len(protectedTurnTail)
 			if exec.gracefulTerminal {
 				msgs := append([]providers.Message(nil), exec.messages...)
-				exec.callMessages = append(msgs, ts.interruptHintMessage())
+				if msg := ts.interruptHintMessage(); msg.Content != "" {
+					exec.callMessages = append(msgs, msg)
+				}
 			}
 			if dropped := originalHistoryCount - len(exec.history); dropped > 0 {
 				logger.WarnCF("agent", "Trimmed rebuilt history after context retry compaction", map[string]any{
