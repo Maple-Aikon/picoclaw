@@ -20,10 +20,26 @@ const (
 	FreshTailCount int = 32
 
 	// LeafChunkTokens is the token target.
-	LeafChunkTokens       int = 20000 // Max tokens per leaf chunk
-	LeafTargetTokens      int = 1200  // Target tokens for leaf summaries
-	CondensedTargetTokens int = 2000  // Target tokens for condensed summaries
-	MaxExpandTokens       int = 4000  // Token cap for expansion queries
+	LeafChunkTokens  int = 20000 // Max tokens per leaf chunk
+	LeafTargetTokens int = 1200  // Target tokens for leaf summaries
+
+	// CondensedTargetTokens is the target tokens for condensed summaries.
+	//
+	// It was 2000, which was equal to the "condensed chunk" threshold
+	// (see selectOldestChunkAtDepth). Measured against production data
+	// (2026-12-14, 546 depth-0 leaf summaries in seahorse.db): the average
+	// leaf summary is ~605 tokens and the largest is 1262, so a 2000-token
+	// threshold needed FOUR contiguous leaf summaries before any condensed
+	// summary could be produced. Conversations that only had three (the
+	// 1.85M-token conv 18) could never condense at all, and the threshold
+	// was effectively "never fire".
+	//
+	// 600 sits just under the measured average, so two or three real leaf
+	// summaries are enough to condense while still giving the summarizer a
+	// meaningful chunk to merge.
+	CondensedTargetTokens int = 600
+
+	MaxExpandTokens int = 4000 // Token cap for expansion queries
 
 	// MaxCompactIterations caps CompactUntilUnder to prevent infinite loops.
 	// Each iteration reduces ~4x tokens via leaf (8:1) or condensed (4:1) compaction.

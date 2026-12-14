@@ -499,7 +499,7 @@ func TestCompactCondensedUsesOrdinalAwareSelection(t *testing.T) {
 			Kind:           SummaryKindLeaf,
 			Depth:          0,
 			Content:        fmt.Sprintf("leaf summary %d", i),
-			TokenCount:     500, // 5 × 500 = 2500 >= CondensedTargetTokens (2000)
+			TokenCount:     500, // 5 × 500 = 2500 >= CondensedTargetTokens
 		})
 		s.AppendContextSummary(ctx, convID, summary.SummaryID)
 	}
@@ -566,7 +566,7 @@ func TestSelectOldestChunkAtDepthMinTokens(t *testing.T) {
 	ce, s, convID := newTestCompactionEngine(t)
 	ctx := context.Background()
 
-	// Create summaries with very low token counts (total < 2000)
+	// Create summaries with very low token counts (total < CondensedTargetTokens)
 	for i := 0; i < 5; i++ {
 		summary, _ := s.CreateSummary(ctx, CreateSummaryInput{
 			ConversationID: convID,
@@ -584,13 +584,13 @@ func TestSelectOldestChunkAtDepthMinTokens(t *testing.T) {
 		s.AppendContextMessage(ctx, convID, m.ID)
 	}
 
-	// Should return nil because total tokens (250) < 2000 minimum
+	// Should return nil because total tokens (250) < CondensedTargetTokens minimum
 	chunk, err := ce.selectOldestChunkAtDepth(ctx, convID, 0)
 	if err != nil {
 		t.Fatalf("selectOldestChunkAtDepth: %v", err)
 	}
 	if len(chunk) > 0 {
-		t.Errorf("expected empty chunk when tokens < 2000, got %d summaries", len(chunk))
+		t.Errorf("expected empty chunk when tokens < CondensedTargetTokens, got %d summaries", len(chunk))
 	}
 }
 
@@ -598,7 +598,7 @@ func TestSelectOldestChunkAtDepthPassesMinTokens(t *testing.T) {
 	ce, s, convID := newTestCompactionEngine(t)
 	ctx := context.Background()
 
-	// Create summaries with enough tokens (total >= 2000)
+	// Create summaries with enough tokens (total >= CondensedTargetTokens)
 	for i := 0; i < 5; i++ {
 		summary, _ := s.CreateSummary(ctx, CreateSummaryInput{
 			ConversationID: convID,
@@ -608,7 +608,7 @@ func TestSelectOldestChunkAtDepthPassesMinTokens(t *testing.T) {
 				"substantial summary with enough content to meet minimum token threshold for condensation candidate %d",
 				i,
 			),
-			TokenCount: 500, // 5 × 500 = 2500 >= 2000
+			TokenCount: 500, // 5 × 500 = 2500 >= CondensedTargetTokens
 		})
 		s.AppendContextSummary(ctx, convID, summary.SummaryID)
 	}
@@ -619,13 +619,13 @@ func TestSelectOldestChunkAtDepthPassesMinTokens(t *testing.T) {
 		s.AppendContextMessage(ctx, convID, m.ID)
 	}
 
-	// Should return chunk because total tokens (2500) >= 2000
+	// Should return chunk because total tokens (2500) >= CondensedTargetTokens
 	chunk, err := ce.selectOldestChunkAtDepth(ctx, convID, 0)
 	if err != nil {
 		t.Fatalf("selectOldestChunkAtDepth: %v", err)
 	}
 	if len(chunk) == 0 {
-		t.Error("expected non-empty chunk when tokens >= 2000")
+		t.Error("expected non-empty chunk when tokens >= CondensedTargetTokens")
 	}
 }
 

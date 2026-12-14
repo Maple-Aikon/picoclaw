@@ -45,8 +45,8 @@ func TestConstants(t *testing.T) {
 	if LeafTargetTokens != 1200 {
 		t.Errorf("expected LeafTargetTokens = 1200, got %d", LeafTargetTokens)
 	}
-	if CondensedTargetTokens != 2000 {
-		t.Errorf("expected CondensedTargetTokens = 2000, got %d", CondensedTargetTokens)
+	if CondensedTargetTokens != 600 {
+		t.Errorf("expected CondensedTargetTokens = 600, got %d", CondensedTargetTokens)
 	}
 	if MaxExpandTokens != 4000 {
 		t.Errorf("expected MaxExpandTokens = 4000, got %d", MaxExpandTokens)

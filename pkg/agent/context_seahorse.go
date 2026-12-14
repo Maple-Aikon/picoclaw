@@ -72,8 +72,19 @@ func newSeahorseContextManager(_ json.RawMessage, al *AgentLoop) (ContextManager
 	agent := al.registry.GetDefaultAgent()
 	dbPath := agent.Workspace + "/sessions/seahorse.db"
 
-	// Create CompleteFn from provider
-	completeFn := providerToCompleteFn(agent.Provider, agent.Model)
+	// Create CompleteFn from provider.
+	//
+	// The summarizer goes through the SAME fallback chain the chat path
+	// uses. Before this it called the primary provider directly, so a
+	// single 429 ("Token Plan usage limit reached") killed the leaf
+	// summary outright and aborted the whole compaction call — 6 of 9
+	// leaf compactions failed that way on 2026-12-14.
+	//
+	// The chain matters because the candidates sit on DIFFERENT quota
+	// pools: the primary talks to api.minimax.io directly, while the
+	// LiteLLM fallback holds its own MiniMax credential. The chat path
+	// already recovered from this 21 times on the same day.
+	completeFn := al.seahorseCompleteFn(agent)
 
 	// Create engine
 	engine, err := seahorse.NewEngine(seahorse.Config{
@@ -121,6 +132,86 @@ func providerToCompleteFn(provider providers.LLMProvider, model string) seahorse
 			return "", err
 		}
 		return resp.Content, nil
+	}
+}
+
+// seahorseCompleteFn builds the summarizer's CompleteFn on top of the
+// agent's fallback chain.
+//
+// Why the chain and not the primary provider directly: the summarizer used
+// to call the primary provider alone, so ONE quota failure (HTTP 429,
+// "Token Plan usage limit reached") aborted the leaf summary and, with it,
+// the whole compaction call. On 2026-12-14 that killed 6 of 9 leaf
+// compactions.
+//
+// Why the chain helps: the candidates sit on DIFFERENT quota pools. The
+// primary talks to api.minimax.io with the configured credential, while the
+// LiteLLM fallback holds its own MiniMax credential. The chat path already
+// recovered from this exact 429 through the same chain (21 successful
+// failovers recorded in gateway.log that day).
+//
+// The chain is re-read on every call because a config reload REPLACES it
+// (see AgentLoop.reload), and the candidates are re-read for the same
+// reason: a reload can change the fallback list.
+//
+// When there is nothing to fail over to (no chain, or a single candidate),
+// this falls back to the previous direct-call behaviour.
+func (al *AgentLoop) seahorseCompleteFn(agent *AgentInstance) seahorse.CompleteFn {
+	return func(ctx context.Context, prompt string, opts seahorse.CompleteOptions) (string, error) {
+		current := agent
+		if registry := al.GetRegistry(); registry != nil {
+			if latest := registry.GetDefaultAgent(); latest != nil {
+				current = latest
+			}
+		}
+		if current == nil {
+			return "", fmt.Errorf("seahorse: no agent available for summarization")
+		}
+
+		chain := al.GetFallback()
+		candidates := current.Candidates
+		if chain == nil || len(candidates) <= 1 {
+			// No failover possible: call the primary directly, exactly as
+			// before this change.
+			return providerToCompleteFn(current.Provider, current.Model)(ctx, prompt, opts)
+		}
+
+		messages := []providers.Message{{Role: "user", Content: prompt}}
+		chatOpts := map[string]any{
+			"max_tokens":       opts.MaxTokens,
+			"temperature":      opts.Temperature,
+			"prompt_cache_key": "seahorse",
+		}
+
+		result, err := chain.ExecuteCandidate(
+			ctx,
+			candidates,
+			func(ctx context.Context, candidate providers.FallbackCandidate) (*providers.LLMResponse, error) {
+				provider := current.CandidateProviders[providers.ModelKey(candidate.Provider, candidate.Model)]
+				if provider == nil {
+					provider = current.Provider
+				}
+				if provider == nil {
+					return nil, fmt.Errorf(
+						"seahorse: no provider for candidate %s/%s",
+						candidate.Provider,
+						candidate.Model,
+					)
+				}
+				// The candidate's MODEL (the model id the provider sends on
+				// the wire) is used here, not the config alias: the chat
+				// path does the same, and a candidate may point at a
+				// different provider than the primary.
+				return provider.Chat(ctx, messages, nil, candidate.Model, chatOpts)
+			},
+		)
+		if err != nil {
+			return "", err
+		}
+		if result == nil || result.Response == nil {
+			return "", fmt.Errorf("seahorse: fallback chain returned no response")
+		}
+		return result.Response.Content, nil
 	}
 }
 

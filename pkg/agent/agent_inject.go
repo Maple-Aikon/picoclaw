@@ -7,6 +7,7 @@ import (
 	"github.com/sipeed/picoclaw/pkg/channels"
 	"github.com/sipeed/picoclaw/pkg/config"
 	"github.com/sipeed/picoclaw/pkg/media"
+	"github.com/sipeed/picoclaw/pkg/providers"
 	"github.com/sipeed/picoclaw/pkg/tools"
 )
 
@@ -33,6 +34,18 @@ func (al *AgentLoop) GetConfig() *config.Config {
 	al.mu.RLock()
 	defer al.mu.RUnlock()
 	return al.cfg
+}
+
+// GetFallback returns the current fallback chain.
+//
+// The chain is read under the lock because a config reload REPLACES it
+// (see AgentLoop.reload), so a pointer captured earlier can be stale.
+// Callers that need the chain for more than one call should re-read it
+// instead of caching the pointer.
+func (al *AgentLoop) GetFallback() *providers.FallbackChain {
+	al.mu.RLock()
+	defer al.mu.RUnlock()
+	return al.fallback
 }
 
 func (al *AgentLoop) SetMediaStore(s media.MediaStore) {

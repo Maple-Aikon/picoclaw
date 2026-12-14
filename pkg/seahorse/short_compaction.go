@@ -581,8 +581,8 @@ func (e *CompactionEngine) selectOldestChunkAtDepth(
 	}
 
 	// Min tokens check: spec line 808
-	// chunk tokens must be >= max(CondensedTargetTokens, LeafChunkTokens × 0.1) = 2000
-	minTokens := CondensedTargetTokens // 2000
+	// chunk tokens must be >= max(CondensedTargetTokens, LeafChunkTokens × 0.1)
+	minTokens := CondensedTargetTokens
 	if accumTokens < minTokens {
 		return nil, nil
 	}
@@ -612,6 +612,19 @@ func (e *CompactionEngine) generateLeafSummary(
 		Temperature: 0.3,
 	})
 	if err != nil {
+		if quotaExhausted(err) {
+			// The provider quota is gone (429 / billing). Every further
+			// LLM call would fail the same way, so escalate straight to
+			// the deterministic truncation instead of burning the turn.
+			//
+			// Before this, the error propagated up to compactLeaf and
+			// Compact() aborted, so a quota window of a few hours could
+			// stop compaction entirely and let the context grow unbounded.
+			logger.WarnCF("seahorse", "leaf: provider quota exhausted, using deterministic truncation", map[string]any{
+				"error": err.Error(),
+			})
+			return truncateSummary(messages), nil
+		}
 		return "", err
 	}
 	if content == "" {
@@ -621,6 +634,12 @@ func (e *CompactionEngine) generateLeafSummary(
 			Temperature: 0,
 		})
 		if err != nil {
+			if quotaExhausted(err) {
+				logger.WarnCF("seahorse", "leaf: provider quota exhausted, using deterministic truncation", map[string]any{
+					"error": err.Error(),
+				})
+				return truncateSummary(messages), nil
+			}
 			return "", err
 		}
 	}
@@ -675,6 +694,12 @@ func (e *CompactionEngine) generateCondensedSummary(ctx context.Context, summari
 		Temperature: 0.3,
 	})
 	if err != nil {
+		if quotaExhausted(err) {
+			logger.WarnCF("seahorse", "condensed: provider quota exhausted, using deterministic truncation", map[string]any{
+				"error": err.Error(),
+			})
+			return truncateCondensedSummaries(summaries), nil
+		}
 		return "", err
 	}
 	if content == "" {
@@ -683,6 +708,12 @@ func (e *CompactionEngine) generateCondensedSummary(ctx context.Context, summari
 			Temperature: 0,
 		})
 		if err != nil {
+			if quotaExhausted(err) {
+				logger.WarnCF("seahorse", "condensed: provider quota exhausted, using deterministic truncation", map[string]any{
+					"error": err.Error(),
+				})
+				return truncateCondensedSummaries(summaries), nil
+			}
 			return "", err
 		}
 	}
@@ -698,6 +729,12 @@ func (e *CompactionEngine) generateCondensedSummary(ctx context.Context, summari
 		Temperature: 0.3,
 	})
 	if err != nil {
+		if quotaExhausted(err) {
+			logger.WarnCF("seahorse", "condensed: provider quota exhausted, using deterministic truncation", map[string]any{
+				"error": err.Error(),
+			})
+			return truncateCondensedSummaries(summaries), nil
+		}
 		return "", err
 	}
 	if content != "" {
@@ -965,4 +1002,32 @@ func minInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// quotaExhausted reports whether err means "the provider cannot serve this
+// request right now, and another attempt would fail the same way".
+//
+// It covers the two quota-shaped reasons:
+//
+//   - FailoverRateLimit: HTTP 429, "Token Plan usage limit reached", ...
+//   - FailoverBilling: the plan/credits are exhausted.
+//
+// The classifier is the SAME one the fallback chain uses
+// (providers.ClassifyError), so seahorse and the chat path agree on what a
+// quota failure looks like. That matters: a seahorse summary that only
+// failed because of a quota window must NOT be reported as a hard failure,
+// and a genuine bug (bad request, bad model) must NOT be silently swallowed
+// into a truncated summary.
+//
+// Errors that the classifier does not recognise return false, so the
+// caller keeps the previous "propagate the error" behaviour.
+func quotaExhausted(err error) bool {
+	if err == nil {
+		return false
+	}
+	failErr := providers.ClassifyError(err, "", "")
+	if failErr == nil {
+		return false
+	}
+	return failErr.Reason == providers.FailoverRateLimit || failErr.Reason == providers.FailoverBilling
 }
