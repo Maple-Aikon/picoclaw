@@ -201,39 +201,46 @@ func TestTruncatedRecovery_SoftThenHardThenExhausted(t *testing.T) {
 // per-iteration reset block nor the handleGoalRecovery entry may zero it.
 // A per-iteration counter restarts at 0 on every bump, so the exhausted
 // branch could never be reached.
+//
+// The assert scans the WHOLE file for an assignment to the counter rather
+// than a fixed byte window around the reset block: a window would silently
+// stop covering the reset once unrelated lines are added nearby.
 func TestTruncatedRecovery_CounterIsTurnLevel(t *testing.T) {
-	src, err := os.ReadFile("turn_coord.go")
+	forbidden := []string{
+		"truncatedResponseTurnCount = 0",
+		"truncatedResponseTurnCount++",
+		"truncatedResponseTurnCount = ts.",
+	}
+	// recovery_goal.go is the ONLY place allowed to touch the counter
+	// (it increments it). Every other file must leave it alone.
+	scanned := map[string]bool{
+		"turn_state.go":                 false,
+		"turn_coord.go":                 false,
+		"pipeline_llm.go":               false,
+		"retry_execute_tool_chain.go":   false,
+		"goal_phase_stuck_detection.go": false,
+	}
+	for name := range scanned {
+		src, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		body := string(src)
+		for _, needle := range forbidden {
+			if strings.Contains(body, needle) {
+				t.Errorf("%s must not touch the turn-scoped truncated counter (%q found)", name, needle)
+			}
+		}
+		scanned[name] = true
+	}
+	// The counter MUST be incremented somewhere, otherwise the ladder in
+	// TestTruncatedRecovery_SoftThenHardThenExhausted would be dead code.
+	src, err := os.ReadFile("recovery_goal.go")
 	if err != nil {
-		t.Fatalf("read turn_coord.go: %v", err)
+		t.Fatalf("read recovery_goal.go: %v", err)
 	}
-	body := string(src)
-	// The per-iteration reset block is the one that zeroes
-	// emptyResponseRecoveryCount.
-	marker := "ts.emptyResponseRecoveryCount = 0"
-	idx := strings.Index(body, marker)
-	if idx < 0 {
-		t.Fatal("per-iteration reset block not found in turn_coord.go")
-	}
-	block := body[idx : idx+400]
-	if strings.Contains(block, "truncatedResponseTurnCount") {
-		t.Error("the per-iteration reset block must NOT reset truncatedResponseTurnCount (it is turn-scoped)")
-	}
-
-	// Same for the handleGoalRecovery entry (the sibling counters are
-	// reset there because their triggers have per-iteration caps).
-	src2, err := os.ReadFile("pipeline_llm.go")
-	if err != nil {
-		t.Fatalf("read pipeline_llm.go: %v", err)
-	}
-	body2 := string(src2)
-	marker2 := "ts.textOnlySoftRetriesDone = 0"
-	idx2 := strings.Index(body2, marker2)
-	if idx2 < 0 {
-		t.Fatal("handleGoalRecovery counter reset block not found in pipeline_llm.go")
-	}
-	block2 := body2[idx2 : idx2+400]
-	if strings.Contains(block2, "truncatedResponseTurnCount") {
-		t.Error("handleGoalRecovery must NOT reset truncatedResponseTurnCount (it is turn-scoped)")
+	if !strings.Contains(string(src), "ts.truncatedResponseTurnCount++") {
+		t.Error("recovery_goal.go must increment the turn-scoped truncated counter")
 	}
 }
 
