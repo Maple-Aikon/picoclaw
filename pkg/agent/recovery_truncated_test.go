@@ -506,6 +506,123 @@ func TestTruncatedRecovery_MessageFollowsRealOutcome(t *testing.T) {
 	}
 }
 
+// T11c (unknown outcome) - when the goal file EXISTS but cannot be
+// parsed, the store returns an error. We then do NOT know whether the
+// goal is still active, so the outcome must be "unknown" — saying
+// "there was no active goal" would be just as wrong as saying
+// "was archived".
+//
+// This executes the real finalize path (not just the message
+// selector), so a mutation that collapses "unknown" into "none" is
+// caught.
+func TestTruncatedRecovery_UnreadableGoalFileYieldsUnknownOutcome(t *testing.T) {
+	_, agent, cleanup := newTurnCoordTestLoop(t, &simpleConvProvider{})
+	defer cleanup()
+	ws := t.TempDir()
+	agent.Workspace = ws
+
+	// A goal file that exists but has broken YAML frontmatter.
+	goalDir := filepath.Join(ws, "memory", "goal")
+	if err := os.MkdirAll(goalDir, 0o755); err != nil {
+		t.Fatalf("mkdir goal dir: %v", err)
+	}
+	broken := `---
+name: [unclosed
+status: active
+---
+
+# Goal: broken
+`
+	if err := os.WriteFile(filepath.Join(goalDir, "sk_v1_trunc.md"), []byte(broken), 0o600); err != nil {
+		t.Fatalf("write broken goal file: %v", err)
+	}
+
+	ts := newTurnState(agent, makeTestProcessOpts("sk_v1_trunc"), turnEventScope{
+		turnID:  "turn-truncated",
+		context: newTurnContext(nil, nil, nil),
+	})
+
+	outcome, err := ts.finalizeGoalOnTurnEndWithCount(GoalAbortReasonTruncatedResponse, 0)
+	if err != nil {
+		t.Fatalf("finalizeGoalOnTurnEndWithCount returned an error: %v", err)
+	}
+	if outcome != GoalArchiveOutcomeUnknown {
+		t.Errorf("outcome = %q, want %q (the goal file exists but cannot be parsed)", outcome, GoalArchiveOutcomeUnknown)
+	}
+	if ts.goalArchiveOutcome != GoalArchiveOutcomeUnknown {
+		t.Errorf("ts.goalArchiveOutcome = %q, want %q", ts.goalArchiveOutcome, GoalArchiveOutcomeUnknown)
+	}
+	// The message for that outcome must not claim the goal was archived
+	// and must not claim there was no goal.
+	msg := truncatedResponseExhaustedMessage(ts.goalArchiveOutcome)
+	if strings.Contains(msg, "Your goal was archived") {
+		t.Errorf("the unknown outcome must not claim the goal was archived, got %q", msg)
+	}
+	if strings.Contains(msg, "no active goal to archive") {
+		t.Errorf("the unknown outcome must not claim there was no active goal, got %q", msg)
+	}
+}
+
+// T11c (no goal at all) - no goal file on disk means we KNOW there was
+// nothing to archive, so the outcome is "none" (not "unknown").
+func TestTruncatedRecovery_MissingGoalFileYieldsNoneOutcome(t *testing.T) {
+	_, agent, cleanup := newTurnCoordTestLoop(t, &simpleConvProvider{})
+	defer cleanup()
+	ws := t.TempDir()
+	agent.Workspace = ws
+
+	ts := newTurnState(agent, makeTestProcessOpts("sk_v1_trunc"), turnEventScope{
+		turnID:  "turn-truncated",
+		context: newTurnContext(nil, nil, nil),
+	})
+
+	outcome, err := ts.finalizeGoalOnTurnEndWithCount(GoalAbortReasonTruncatedResponse, 0)
+	if err != nil {
+		t.Fatalf("finalizeGoalOnTurnEndWithCount returned an error: %v", err)
+	}
+	if outcome != GoalArchiveOutcomeNone {
+		t.Errorf("outcome = %q, want %q (no goal file at all)", outcome, GoalArchiveOutcomeNone)
+	}
+}
+
+// T11c (write failure) - when the goal file cannot be written, the
+// outcome is "failed" and the message must NOT claim the goal was
+// archived.
+func TestTruncatedRecovery_WriteFailureYieldsFailedOutcome(t *testing.T) {
+	_, agent, cleanup := newTurnCoordTestLoop(t, &simpleConvProvider{})
+	defer cleanup()
+	ws := t.TempDir()
+	agent.Workspace = ws
+	writeActiveGoalInWorkspace(t, ws, "sk_v1_trunc")
+
+	ts := newTurnState(agent, makeTestProcessOpts("sk_v1_trunc"), turnEventScope{
+		turnID:  "turn-truncated",
+		context: newTurnContext(nil, nil, nil),
+	})
+
+	// Make the goal directory read-only so the atomic write fails.
+	goalDir := filepath.Join(ws, "memory", "goal")
+	if err := os.Chmod(goalDir, 0o500); err != nil {
+		t.Skipf("cannot chmod the goal dir on this filesystem: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(goalDir, 0o755) })
+
+	outcome, err := ts.finalizeGoalOnTurnEndWithCount(GoalAbortReasonTruncatedResponse, 0)
+	if err == nil {
+		t.Skip("the goal write unexpectedly succeeded (running as a user that bypasses file permissions)")
+	}
+	if outcome != GoalArchiveOutcomeFailed {
+		t.Errorf("outcome = %q, want %q (the goal file could not be written)", outcome, GoalArchiveOutcomeFailed)
+	}
+	if ts.goalArchiveOutcome != GoalArchiveOutcomeFailed {
+		t.Errorf("ts.goalArchiveOutcome = %q, want %q", ts.goalArchiveOutcome, GoalArchiveOutcomeFailed)
+	}
+	msg := truncatedResponseExhaustedMessage(ts.goalArchiveOutcome)
+	if strings.Contains(msg, "Your goal was archived") {
+		t.Errorf("the failed outcome must not claim the goal was archived, got %q", msg)
+	}
+}
+
 // T11c (post-report suppression) - on the post-final-report iteration the
 // fallback stays silent by design (the user already got the summary via
 // the tool publish).
