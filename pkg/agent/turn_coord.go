@@ -781,6 +781,18 @@ func (al *AgentLoop) applyFallbackForEmptyResponse(ts *turnState) string {
 			})
 		return ""
 	}
+	// F5: the response was cut off by the output-token limit over and over,
+	// so the turn ended without a reply. Say what REALLY happened — and
+	// report the REAL archive outcome, because "your goal was archived" is
+	// only true when the goal file was actually written.
+	//
+	// This branch sits AFTER the postCompleteGoalReportSent guard (that
+	// iteration is silent by design — the user already got the summary via
+	// the tool publish) and BEFORE the goal-store read (no need to read the
+	// store here: the outcome was already recorded during the archive).
+	if ts.truncatedResponseExhausted {
+		return truncatedResponseExhaustedMessage(ts.goalArchiveOutcome)
+	}
 	// Phase 12.52a Item B (DOUBT-F1+F2, SIMP-F1): read the goal store
 	// exactly ONCE — after the guard above — and reuse the pointer for
 	// all three consumers (goal.Summary, phase-stuck message, branch-1.5

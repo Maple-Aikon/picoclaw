@@ -84,6 +84,13 @@ type RecoveryContext struct {
 	ToolExecError string // for ToolExecError trigger: the error message from the tool executor
 	ProviderError bool   // for ProviderTransient trigger: was this a provider-side transient error
 
+	// FinishReason (F5): provider-reported finish_reason of the response
+	// being evaluated. "length" / "truncated" / "max_tokens" means the
+	// response was CUT OFF (thinking ate the whole output-token budget)
+	// — that is NOT the same thing as "the model returned an empty
+	// response" and must not be reported as such.
+	FinishReason string
+
 	// PostCompleteGoalReport (Phase 12.27): for text-only triggers at
 	// GoalPhaseFinal — has the post-complete_goal final-report iter already
 	// fired (Phase 12.7)? If true, recovery is silent (RecoveryNone) because
@@ -121,6 +128,28 @@ const (
 	// soft (#1, #2) → hard (#3) → archive (#4). Fires only when
 	// EmptyResponseRecoveryCap is reached.
 	EmptyResponseHardMessage = "⚠️ Your response is still empty after retries. You MUST produce a non-empty text response or invoke a tool in your next message. If the response is still empty, this turn will be archived."
+	// TruncatedResponseRetryMessage (F5) — tells the LLM the TRUE cause:
+	// the response was cut off by the output-token limit before any
+	// content was produced (thinking ate the whole budget). It must NOT
+	// reuse EmptyResponseRecoveryMessage — that one says "was empty",
+	// which is a lie about what happened.
+	TruncatedResponseRetryMessage = "Your previous response was cut off by the output-token limit before any content was produced (thinking consumed the whole budget). Do not deliberate at length — call a tool immediately, or reply with a very short message."
+	// TruncatedResponseHardMessage (F5) — hard direction (last chance
+	// before the iteration is bumped).
+	TruncatedResponseHardMessage = "⚠️ Your response was cut off again by the output-token limit. You MUST call a tool in your next message; do not spend tokens on thinking."
+	// TruncatedResponseExhaustedMessageArchived (F5) — the goal really WAS
+	// archived (store.Write succeeded).
+	TruncatedResponseExhaustedMessageArchived = "The model's output was cut off repeatedly by the output-token limit, so this turn ended without a reply. Your goal was archived (reason: bexhausted:truncated_response) — send a new message to set the goal again and continue."
+	// TruncatedResponseExhaustedMessageArchiveFailed — writing the goal
+	// file failed ⇒ must NOT claim it was archived.
+	TruncatedResponseExhaustedMessageArchiveFailed = "The model's output was cut off repeatedly by the output-token limit, so this turn ended without a reply. Your goal could NOT be archived (writing the goal file failed), so it may still be active — send a new message to check its status and continue."
+	// TruncatedResponseExhaustedMessageNoGoal — there was no active goal
+	// to archive ⇒ must NOT claim it was archived.
+	TruncatedResponseExhaustedMessageNoGoal = "The model's output was cut off repeatedly by the output-token limit, so this turn ended without a reply. There was no active goal to archive. Send a new message to continue."
+	// TruncatedResponseExhaustedMessageUnknown — the goal file could not
+	// be read ⇒ we do NOT know whether the goal is still active ⇒ must
+	// NOT claim it was archived and must NOT claim there was no goal.
+	TruncatedResponseExhaustedMessageUnknown = "The model's output was cut off repeatedly by the output-token limit, so this turn ended without a reply. The state of your goal could NOT be determined (the goal file could not be read), so it may still be active — send a new message to check its status and continue."
 
 	// TextOnlySoftRetryMessage (Phase 12 + 12.38 A2 rewrite) — fires on the
 	// first text-only retry within an iteration. Per F30 (Kimi HIGH): must
@@ -274,6 +303,69 @@ func buildEmptyResponseRetryMessageWithPhase(phase string, hard bool) string {
 	return base + phaseContextSuffix(phase)
 }
 
+// buildTruncatedResponseRetryMessageWithPhase (F5) — same convention as
+// buildEmptyResponseRetryMessageWithPhase, but the body names the TRUE
+// cause (output-token limit cut the response off) instead of pretending
+// the model returned an empty response.
+func buildTruncatedResponseRetryMessageWithPhase(phase string, hard bool) string {
+	base := TruncatedResponseRetryMessage
+	if hard {
+		base = TruncatedResponseHardMessage
+	}
+	return base + phaseContextSuffix(phase)
+}
+
+// truncatedResponseExhaustedMessage (F5) picks the user-facing message
+// from the REAL archive outcome.
+//
+// The agent must never claim "your goal was archived" unless the goal file
+// was actually written — a nil error from the finalize path is not proof of
+// an archive.
+func truncatedResponseExhaustedMessage(outcome GoalArchiveOutcome) string {
+	switch outcome {
+	case GoalArchiveOutcomeArchived:
+		return TruncatedResponseExhaustedMessageArchived
+	case GoalArchiveOutcomeFailed:
+		return TruncatedResponseExhaustedMessageArchiveFailed
+	case GoalArchiveOutcomeUnknown:
+		return TruncatedResponseExhaustedMessageUnknown
+	default:
+		return TruncatedResponseExhaustedMessageNoGoal
+	}
+}
+
+// isTruncatedFinishReason (F5) — the provider reported that the response
+// was cut off because of a token limit.
+//
+// Vocabulary is measured from the providers in this repo:
+//   - pkg/providers/anthropic_messages/provider.go → "length"
+//   - pkg/providers/anthropic/provider.go         → "max_tokens"
+//   - pkg/providers/common/common.go              → "truncated"
+//
+// Anything else (including "stop" and "") means the response was NOT cut
+// off ⇒ the empty-response branch keeps its old behaviour.
+func isTruncatedFinishReason(reason string) bool {
+	switch reason {
+	case "length", "truncated", "max_tokens":
+		return true
+	}
+	return false
+}
+
+// finishReasonOf (F5) — nil-safe accessor for
+// providers.LLMResponse.FinishReason.
+//
+// The recovery path in retry_execute_tool_chain.go works on a response
+// pointer that CAN be nil (the existing code there nil-checks it), so
+// reading .FinishReason directly would panic. A nil response yields "" ⇒
+// "not truncated" ⇒ the pre-existing behaviour is preserved.
+func finishReasonOf(resp *providers.LLMResponse) string {
+	if resp == nil {
+		return ""
+	}
+	return resp.FinishReason
+}
+
 // buildTextOnlyRetryMessageWithPhase constructs the text-only-restricted
 // retry message body for the given phase, appending the phase-context
 // suffix. Used by the restricted (non-OPEN) text-only return sites at
@@ -307,6 +399,18 @@ func buildTextOnlyRetryMessageWithPhase(phase string, hard bool, restricted bool
 // inside one iteration, NOT iteration counts.
 const (
 	EmptyResponseRecoveryCap = 3 // Phase 12.37: 3 same-iter retries per spec 9 (was 2; now soft-soft-hard)
+	// TruncatedResponseTurnCap (F5) is the TURN-level budget of
+	// truncated-response recoveries. Sequence for cap=4:
+	//   count=1 → soft (same iteration)
+	//   count=2 → soft (same iteration)
+	//   count=3 → hard (bump iteration, goal KEPT)
+	//   count=4 → exhausted (archive goal + turn ends)
+	//
+	// It MUST be a turn-level counter, not a per-iteration one: the
+	// per-iteration reset block in turn_coord.go zeroes the sibling
+	// counters on every bump, which would restart this budget at 0 and
+	// make the exhausted branch unreachable.
+	TruncatedResponseTurnCap = 4
 	// TextOnlySoftRetryCap is the Phase 12 redesign text-only soft cap: text-only retries fire 2x per iteration with escalation.
 	// Soft prompt (TextOnlySoftRetryMessage) fires first, then hard prompt
 	// (TextOnlyHardRetryMessage). If both fire and LLM still produces
@@ -330,8 +434,9 @@ const (
 // RecoveryContext and the per-iteration counters on ts. Returns the action
 // plus an optional message to inject into the conversation.
 //
-// This function is pure (no side effects, no logger writes) so it can be
-// unit-tested without mocking the full pipeline.
+// NOTE: this function is NOT pure — it mutates the recovery counters on ts
+// (textOnlyStreak, emptyResponseRecoveryCount, truncatedResponseTurnCount,
+// …) and writes logger lines.
 func evaluateRecovery(ts *turnState, ctx RecoveryContext) (RecoveryAction, string) {
 	// Plan §3.3 site 4 (Phase 12.48b): policy-driven early-return.
 	// PostCompleteGoalReportSent (runtime flag — not in policy) still
@@ -474,6 +579,45 @@ func evaluateRecovery(ts *turnState, ctx RecoveryContext) (RecoveryAction, strin
 	// through to RecoveryNone → turn ended with DefaultResponse, never
 	// retried (spec point 8a). Count-based cap: soft hint #1-#2, hard
 	// direction #3 (spec point 9). Final+post-report stays silent.
+	// F5: the response was CUT OFF by the provider (finish_reason =
+	// length/truncated/max_tokens), NOT "the model returned an empty
+	// response". Root cause: thinking ate the whole output-token budget,
+	// so Content == "" but the model never got to speak.
+	//
+	// This branch sits BEFORE the empty branch on purpose: the empty
+	// branch tells the user a lie ("your response was empty") and, after
+	// its 3-shot cap, archives the goal with the generic
+	// "bexhausted:goal_recovery" reason.
+	if ctx.TextEmpty && !ctx.HasToolCalls && isTruncatedFinishReason(ctx.FinishReason) {
+		// Same guard as the empty branch: on the post-final-report
+		// iteration recovery must be SILENT (the user already got the
+		// summary through the tool publish).
+		if ctx.Phase == string(GoalPhaseFinal) && ctx.PostCompleteGoalReport {
+			return RecoveryNone, ""
+		}
+		if ts.truncatedResponseExhausted {
+			// Turn-level budget already spent, so this is TERMINAL: the
+			// goal is archived and the turn ends. The user-facing message
+			// is produced LATER (applyFallbackForEmptyResponse) from the
+			// REAL archive outcome, so we return an empty message here
+			// instead of claiming "was archived" blindly.
+			return RecoveryArchiveGoal, ""
+		}
+		ts.truncatedResponseTurnCount++
+		hard := ts.truncatedResponseTurnCount == TruncatedResponseTurnCap-1
+		if hard {
+			// Last chance inside this iteration: bump the iteration and
+			// carry the message forward. The goal is KEPT, only the
+			// exhausted branch archives it.
+			return RecoveryRetryNextIteration, buildTruncatedResponseRetryMessageWithPhase(ctx.Phase, true)
+		}
+		if ts.truncatedResponseTurnCount >= TruncatedResponseTurnCap {
+			// Turn-level budget spent, so archive the goal and end the turn.
+			ts.truncatedResponseExhausted = true
+			return RecoveryArchiveGoal, ""
+		}
+		return RecoveryRetrySameIteration, buildTruncatedResponseRetryMessageWithPhase(ctx.Phase, false)
+	}
 	if ctx.TextEmpty && !ctx.HasToolCalls {
 		if ctx.Phase == string(GoalPhaseFinal) && ctx.PostCompleteGoalReport {
 			return RecoveryNone, ""

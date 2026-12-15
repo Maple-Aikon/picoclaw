@@ -16,6 +16,38 @@ const (
 	GoalAbortReasonToolPanic    = "tool_panic"
 	GoalAbortReasonBexhausted   = "bexhausted" // suffix appended with loop name, e.g. "bexhausted:hook_replay"
 	GoalAbortReasonUserAbort    = "user_abort"
+	// GoalAbortReasonTruncatedResponse (F5) — the response was cut off by
+	// the output-token limit over and over, so the goal was archived. Kept
+	// distinct from the generic "bexhausted:goal_recovery" so the real
+	// cause is readable from the archived goal file.
+	GoalAbortReasonTruncatedResponse = GoalAbortReasonBexhausted + ":truncated_response"
+)
+
+// GoalArchiveOutcome is the REAL result of trying to archive the goal.
+//
+// A nil error from finalizeGoalOnTurnEndWithCount does NOT mean "archived":
+// the function returns nil for every no-op path too (no workspace, no
+// session key, test escape hatch, no goal file, goal not active). Telling
+// the user "your goal was archived" on those paths would be a lie, so the
+// outcome is tracked explicitly and the user-facing message is chosen from
+// it.
+type GoalArchiveOutcome string
+
+const (
+	// GoalArchiveOutcomeNone — nothing was archived, and we KNOW there was
+	// nothing to archive (no goal file, or the goal was not active).
+	GoalArchiveOutcomeNone GoalArchiveOutcome = "none"
+	// GoalArchiveOutcomeArchived — the goal file was written with
+	// status=aborted. This is the only outcome that justifies telling the
+	// user "your goal was archived".
+	GoalArchiveOutcomeArchived GoalArchiveOutcome = "archived"
+	// GoalArchiveOutcomeFailed — writing the goal file failed, so the goal
+	// was NOT archived and may still be active.
+	GoalArchiveOutcomeFailed GoalArchiveOutcome = "failed"
+	// GoalArchiveOutcomeUnknown — the goal file exists but could not be
+	// read/parsed, so we do NOT know whether the goal is still active.
+	// Distinct from "none" (where we know there was no active goal).
+	GoalArchiveOutcomeUnknown GoalArchiveOutcome = "unknown"
 )
 
 // finalizeGoalOnTurnEnd is the single source of truth (Phase 6 Hook 1 —
@@ -47,19 +79,25 @@ const (
 // finalizeGoalOnTurnEndWithCount so a later turn can render the true
 // "failed N attempt(s)" count.
 func (ts *turnState) finalizeGoalOnTurnEnd(reason string) error {
-	return ts.finalizeGoalOnTurnEndWithCount(reason, 0)
+	_, err := ts.finalizeGoalOnTurnEndWithCount(reason, 0)
+	return err
 }
 
 // finalizeGoalOnTurnEndWithCount is the shared implementation. count is the
 // real phase-stuck attempt count to persist into Goal.StuckAttemptCount;
 // 0 means "not a phase-stuck archive" and leaves the field untouched
 // (omitempty → key absent on disk).
-func (ts *turnState) finalizeGoalOnTurnEndWithCount(reason string, count int) error {
+//
+// It returns the REAL outcome of the archive attempt (GoalArchiveOutcome)
+// next to the error, and records it on ts.goalArchiveOutcome so callers
+// can tell "the goal was archived" apart from "there was nothing to
+// archive" or "we could not read the goal file".
+func (ts *turnState) finalizeGoalOnTurnEndWithCount(reason string, count int) (GoalArchiveOutcome, error) {
 	if ts == nil || ts.agent == nil {
-		return nil
+		return GoalArchiveOutcomeNone, nil
 	}
 	if ts.agent.Workspace == "" {
-		return nil
+		return GoalArchiveOutcomeNone, nil
 	}
 
 	// Test-only escape hatch: see AgentLoop.SkipGoalArchiveForTest. Tests
@@ -68,27 +106,29 @@ func (ts *turnState) finalizeGoalOnTurnEndWithCount(reason string, count int) er
 	// (Phase 12.11) archives the seed mid-test. Production callers leave
 	// this false; this branch is unreachable.
 	if ts.agent.SkipGoalArchiveForTest {
-		return nil
+		return GoalArchiveOutcomeNone, nil
 	}
 
 	store := goal.NewStore(ts.agent.Workspace)
 	sessionKey := ts.sessionKey
 	if sessionKey == "" {
-		return nil
+		return GoalArchiveOutcomeNone, nil
 	}
 
 	g, err := store.Read(sessionKey)
 	if err != nil {
-		// Goal file missing or unreadable — nothing to finalize.
-		// A missing/unreadable goal file is the NORMAL case here: there
-		// is nothing to finalize, so the error is logged and swallowed
-		// on purpose.
-		logger.DebugCF("agent", "finalizeGoalOnTurnEnd: no active goal to archive",
+		// The goal file exists but could NOT be read/parsed (a missing
+		// file returns (nil, nil) from the store, so it never lands
+		// here). We do NOT know whether the goal is still active, so the
+		// outcome is "unknown" — not "none".
+		logger.DebugCF("agent", "finalizeGoalOnTurnEnd: goal file unreadable",
 			map[string]any{"session": sessionKey, "reason": reason, "error": err.Error()})
-		return nil //nolint:nilerr // intentional: no goal file means nothing to archive
+		ts.recordGoalArchiveOutcome(GoalArchiveOutcomeUnknown)
+		return GoalArchiveOutcomeUnknown, nil //nolint:nilerr // the read error is logged; there is nothing to archive
 	}
 	if g == nil {
-		return nil
+		ts.recordGoalArchiveOutcome(GoalArchiveOutcomeNone)
+		return GoalArchiveOutcomeNone, nil
 	}
 	if g.Status != goal.StatusActive {
 		// Already finalized (completed/archived/aborted) — idempotent no-op.
@@ -99,7 +139,8 @@ func (ts *turnState) finalizeGoalOnTurnEndWithCount(reason string, count int) er
 				"status":  string(g.Status),
 				"reason":  reason,
 			})
-		return nil
+		ts.recordGoalArchiveOutcome(GoalArchiveOutcomeNone)
+		return GoalArchiveOutcomeNone, nil
 	}
 
 	now := time.Now().UTC()
@@ -119,7 +160,8 @@ func (ts *turnState) finalizeGoalOnTurnEndWithCount(reason string, count int) er
 				"reason":  reason,
 				"error":   err.Error(),
 			})
-		return err
+		ts.recordGoalArchiveOutcome(GoalArchiveOutcomeFailed)
+		return GoalArchiveOutcomeFailed, err
 	}
 
 	logger.InfoCF("agent", "Goal aborted by finalizeGoalOnTurnEnd",
@@ -130,7 +172,23 @@ func (ts *turnState) finalizeGoalOnTurnEndWithCount(reason string, count int) er
 			"reason":     reason,
 			"aborted_at": now.Format(time.RFC3339),
 		})
-	return nil
+	ts.recordGoalArchiveOutcome(GoalArchiveOutcomeArchived)
+	return GoalArchiveOutcomeArchived, nil
+}
+
+// recordGoalArchiveOutcome stores the archive outcome on the turn state.
+//
+// "First terminal truth wins": a successful archive (Archived) is the
+// strongest fact and always overwrites; a weaker outcome (None / Unknown /
+// Failed) never overwrites an Archived that already happened.
+func (ts *turnState) recordGoalArchiveOutcome(outcome GoalArchiveOutcome) {
+	if ts == nil {
+		return
+	}
+	if ts.goalArchiveOutcome == GoalArchiveOutcomeArchived && outcome != GoalArchiveOutcomeArchived {
+		return
+	}
+	ts.goalArchiveOutcome = outcome
 }
 
 // goalArchiveRequestedFromState inspects whether the current turn has

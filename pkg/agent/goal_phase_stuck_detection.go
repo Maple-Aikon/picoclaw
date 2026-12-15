@@ -194,7 +194,7 @@ func finalizePhaseStuckArchive(ts *turnState, phase GoalPhase, msg string) {
 	// F4: phase without a bucket → 0 → omitempty leaves the field absent).
 	count := stuckCountForArchive(ts, phase)
 	ts.lastPhaseStuckError = fmt.Sprintf("%s (attempts: %d)", msg, count)
-	if err := ts.finalizeGoalOnTurnEndWithCount(abortReason, count); err != nil {
+	if _, err := ts.finalizeGoalOnTurnEndWithCount(abortReason, count); err != nil {
 		logger.WarnCF("agent", "finalizePhaseStuckArchive: finalizeGoalOnTurnEnd failed",
 			map[string]any{"error": err.Error()})
 	}

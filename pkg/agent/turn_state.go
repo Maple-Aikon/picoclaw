@@ -311,9 +311,25 @@ type turnState struct {
 	// per-iteration so they don't consume iterationCap slots. Each field resets
 	// at iteration boundary. See plan §5.2 + §5.3 in
 	// picoclaw-goal-lifecycle-long-running-task-với-setviewcomplete-goal-goal-phase-tool-allowlist-20260719.
-	textOnlyStreak             int            // consecutive iterations with text-only LLM response (no tool calls). Goal Phase 1 only.
-	emptyResponseRecoveryCount int            // Phase 12.37: count of same-iter empty-response recovery injections (was bool one-shot; now 3-shot cap per spec 9)
-	toolExecRecoveryAttempts   map[string]int // per-tool execution error retry count (not signature). Same iteration.
+	textOnlyStreak             int // consecutive iterations with text-only LLM response (no tool calls). Goal Phase 1 only.
+	emptyResponseRecoveryCount int // Phase 12.37: count of same-iter empty-response recovery injections (was bool one-shot; now 3-shot cap per spec 9)
+	// truncatedResponseTurnCount (F5) counts truncated-response recoveries
+	// in THIS TURN. It is deliberately NOT reset at the iteration boundary
+	// (the per-iteration reset block in turn_coord.go leaves it alone) —
+	// a per-iteration counter restarts at 0 on every bump, so the
+	// exhausted branch could never be reached and the turn would just
+	// spin until the iteration cap.
+	truncatedResponseTurnCount int
+	// truncatedResponseExhausted (F5) is the terminal flag of the
+	// truncated-response branch: the turn-level budget is spent, the goal
+	// is archived and the turn ends.
+	truncatedResponseExhausted bool
+	// goalArchiveOutcome (F5) records what actually happened to the goal
+	// file during this turn's archive attempt. The user-facing message
+	// for the exhausted truncated-response branch is chosen from it, so
+	// the agent never claims "archived" when nothing was written.
+	goalArchiveOutcome       GoalArchiveOutcome
+	toolExecRecoveryAttempts map[string]int // per-tool execution error retry count (not signature). Same iteration.
 
 	// Phase 12: per-iteration escalation counters for text-only recovery.
 	// Soft retry fires first (gentle prompt), hard retry fires second (firm

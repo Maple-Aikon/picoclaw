@@ -604,6 +604,10 @@ func (p *Pipeline) routeTextOnlyThroughRecovery(
 		HasToolCalls:           false,
 		PostCompleteGoalReport: ts.postCompleteGoalReportSent,
 		MaxIterations:          ts.iterationCap,
+		// F5: finish_reason of the (possibly nil) response — via the
+		// nil-safe accessor, never .FinishReason directly, because
+		// exec.response CAN be nil on this path.
+		FinishReason: finishReasonOf(exec.response),
 	})
 	switch action {
 	case RecoveryRetrySameIteration:

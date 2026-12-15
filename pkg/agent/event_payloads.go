@@ -69,6 +69,16 @@ type LLMResponsePayload struct {
 	ContentLen   int
 	ToolCalls    int
 	HasReasoning bool
+	// FinishReason (F5) — provider-reported finish_reason. "length" /
+	// "truncated" / "max_tokens" means the response was CUT OFF by the
+	// output-token limit, which is a different failure from an empty
+	// response. Empty string when the provider did not report one.
+	//
+	// NOTE: this is a LOWER BOUND — not every response goes through this
+	// event (the paths that assign exec.response without emitting an LLM
+	// response event are not covered), so counting finish_reason=length in
+	// the log undercounts the real total.
+	FinishReason string
 }
 
 // LLMDeltaPayload describes a streamed LLM delta.

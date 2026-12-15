@@ -893,6 +893,10 @@ func (p *Pipeline) proceedPastLLM(
 			ToolCalls:  len(exec.response.ToolCalls),
 			HasReasoning: exec.response.Reasoning != "" || exec.response.ReasoningContent != "" ||
 				len(exec.response.ReasoningDetails) > 0,
+			// F5: surface the provider's finish_reason so a truncated
+			// response is visible in the event log instead of having to be
+			// inferred from content_len==0.
+			FinishReason: exec.response.FinishReason,
 		},
 	)
 
@@ -928,6 +932,10 @@ func (p *Pipeline) proceedPastLLM(
 				MaxIterations:          ts.iterationCap,
 				PostCompleteGoalReport: ts.postCompleteGoalReportSent,
 				ToolKnowledgeRegistry:  ts.agent.Tools,
+				// F5: provider-reported finish_reason — lets the recovery
+				// layer tell "cut off by the token limit" apart from
+				// "the model returned an empty response".
+				FinishReason: finishReasonOf(exec.response),
 			}); action != RecoveryNone {
 				// Phase 12.56: publish the LLM's spoken text BEFORE recovery
 				// intervenes — text-only responses carry content the user
@@ -1599,7 +1607,7 @@ func (p *Pipeline) handleGoalRecovery(
 				// Phase 12.53b D-F1: persist the real stuck count too
 				// (stuckArchiveParams resolves reason+count from one phase).
 				abortReason, stuckCount := ts.stuckArchiveParams(GoalAbortReasonBexhausted + ":goal_recovery")
-				if finalizeErr := ts.finalizeGoalOnTurnEndWithCount(abortReason, stuckCount); finalizeErr != nil {
+				if _, finalizeErr := ts.finalizeGoalOnTurnEndWithCount(abortReason, stuckCount); finalizeErr != nil {
 					logger.WarnCF("agent", "Goal recovery: finalizeGoalOnTurnEnd failed",
 						map[string]any{"error": finalizeErr.Error()})
 				}
@@ -1676,6 +1684,12 @@ func (p *Pipeline) handleGoalRecovery(
 			HasToolCalls:          false,
 			MaxIterations:         ts.iterationCap,
 			ToolKnowledgeRegistry: ts.agent.Tools,
+			// F5: same finish_reason plumbing as the main path, plus the
+			// PostCompleteGoalReport flag the main path already passes —
+			// without it the two paths disagree about the final-report
+			// iteration (the truncated branch guards on it).
+			PostCompleteGoalReport: ts.postCompleteGoalReportSent,
+			FinishReason:           finishReasonOf(exec.response),
 		}
 		nextAction, nextMsg := evaluateRecovery(ts, evalCtx)
 
@@ -1710,6 +1724,19 @@ func (p *Pipeline) handleGoalRecovery(
 			// Update msg for next attempt's callMessages injection.
 			msg = nextMsg
 			return RetryDecisionRetry, nil
+		case RecoveryRetryNextIteration:
+			// F5 (hard step of the truncated-response branch): the
+			// iteration is bumped and the message is carried forward via
+			// ts.pendingRecoveryMessage, which is consumed by
+			// ts.recoveryHintMessage() on the next iteration's LLM call.
+			// The goal is NOT archived at this level.
+			//
+			// Without this case the action fell through to the generic
+			// RetryDecisionDone return below: the iteration WAS still
+			// bumped (ControlContinue), but the message was LOST — the
+			// next iteration never learned why it had to act.
+			ts.pendingRecoveryMessage = nextMsg
+			return RetryDecisionDone, nil
 		case RecoveryArchiveGoal:
 			if !ts.goalArchiveRequested {
 				ts.goalArchiveRequested = true
@@ -1717,7 +1744,16 @@ func (p *Pipeline) handleGoalRecovery(
 				// when the failure was a phase-specific lifecycle tool stuck.
 				// Phase 12.53b D-F1: persist the real stuck count too.
 				abortReason, stuckCount := ts.stuckArchiveParams(GoalAbortReasonBexhausted + ":goal_recovery")
-				if finalizeErr := ts.finalizeGoalOnTurnEndWithCount(abortReason, stuckCount); finalizeErr != nil {
+				if ts.truncatedResponseExhausted && abortReason == GoalAbortReasonBexhausted+":goal_recovery" {
+					// F5: the truncated-response branch has its OWN abort
+					// reason — reading the archived goal later tells the
+					// real cause (the response was cut off), not the
+					// generic "goal recovery exhausted". A phase-stuck
+					// reason (higher priority) is kept as-is.
+					abortReason = GoalAbortReasonTruncatedResponse
+					stuckCount = 0
+				}
+				if _, finalizeErr := ts.finalizeGoalOnTurnEndWithCount(abortReason, stuckCount); finalizeErr != nil {
 					logger.WarnCF("agent", "Goal recovery (archive in retry): finalizeGoalOnTurnEnd failed",
 						map[string]any{"error": finalizeErr.Error()})
 				}
@@ -1931,6 +1967,8 @@ func (p *Pipeline) RecallLLM(
 					ContentLen:   len(resp.Content),
 					ToolCalls:    len(resp.ToolCalls),
 					HasReasoning: resp.Reasoning != "" || resp.ReasoningContent != "" || len(resp.ReasoningDetails) > 0,
+					// F5: same finish_reason telemetry as the main path.
+					FinishReason: resp.FinishReason,
 				},
 			)
 			if IsAgentDebugEnabled() {
