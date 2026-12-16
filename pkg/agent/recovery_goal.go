@@ -151,6 +151,15 @@ const (
 	// NOT claim it was archived and must NOT claim there was no goal.
 	TruncatedResponseExhaustedMessageUnknown = "The model's output was cut off repeatedly by the output-token limit, so this turn ended without a reply. The state of your goal could NOT be determined (the goal file could not be read), so it may still be active — send a new message to check its status and continue."
 
+	// TruncatedResponseNotice (G2) — appended to a user-facing final answer
+	// that the provider cut off mid-way (finish_reason =
+	// length/truncated/max_tokens) while STILL carrying text. F5's retry
+	// branch requires TextEmpty, so before this a cut-off response WITH
+	// content reached the user verbatim with no warning at all. The notice
+	// is a suffix (not a replacement): the partial text the model DID speak
+	// is kept, only the missing tail is named.
+	TruncatedResponseNotice = "\n\n…[response cut off by the output-token limit — the remainder is missing]"
+
 	// TextOnlySoftRetryMessage (Phase 12 + 12.38 A2 rewrite) — fires on the
 	// first text-only retry within an iteration. Per F30 (Kimi HIGH): must
 	// NOT recommend specific tools (no `complete_goal`, no "appropriate tool")
@@ -364,6 +373,19 @@ func finishReasonOf(resp *providers.LLMResponse) string {
 		return ""
 	}
 	return resp.FinishReason
+}
+
+// withTruncationNotice (G2) appends TruncatedResponseNotice to a
+// user-facing answer that the provider cut off mid-way while STILL
+// carrying text. F5's retry branch requires TextEmpty, so a cut-off
+// response WITH content previously reached the user verbatim with no
+// warning. Empty content is left alone (F5 owns that case), and a
+// non-truncated finish reason is a no-op.
+func withTruncationNotice(content string, resp *providers.LLMResponse) string {
+	if content == "" || !isTruncatedFinishReason(finishReasonOf(resp)) {
+		return content
+	}
+	return content + TruncatedResponseNotice
 }
 
 // buildTextOnlyRetryMessageWithPhase constructs the text-only-restricted

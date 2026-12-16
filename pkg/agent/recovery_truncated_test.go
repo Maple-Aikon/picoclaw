@@ -689,3 +689,89 @@ func TestTruncatedRecovery_RuntimeEventCarriesFinishReason(t *testing.T) {
 		t.Errorf("finish_reason = %v, want %q", got, "length")
 	}
 }
+
+// ---------------------------------------------------------------------------
+// G2 - a response cut off mid-way that STILL carries text must reach the
+// user with an explicit truncation notice. F5's retry branch requires
+// TextEmpty, so before this fix the partial text was delivered verbatim
+// with no warning at all.
+// ---------------------------------------------------------------------------
+
+// truncatedWithTextProvider answers EVERY call with a NON-empty response
+// whose finish_reason says the provider cut it off - the G2 signature.
+type truncatedWithTextProvider struct {
+	content string
+	mu      sync.Mutex
+	calls   int
+}
+
+func (p *truncatedWithTextProvider) Chat(
+	ctx context.Context,
+	messages []providers.Message,
+	toolDefs []providers.ToolDefinition,
+	model string,
+	opts map[string]any,
+) (*providers.LLMResponse, error) {
+	if isTaskExtractionCall(messages, toolDefs, opts) {
+		return &providers.LLMResponse{Content: taskExtractionResponse(messages)}, nil
+	}
+	p.mu.Lock()
+	p.calls++
+	p.mu.Unlock()
+	return &providers.LLMResponse{Content: p.content, FinishReason: "length"}, nil
+}
+
+func (p *truncatedWithTextProvider) GetDefaultModel() string { return "truncated-text-model" }
+
+// G2 (unit) - withTruncationNotice only fires on a truncated finish reason
+// WITH text; empty content (F5's case), a normal stop, and a nil response
+// are all left untouched.
+func TestWithTruncationNotice_EdgeCases(t *testing.T) {
+	if got := withTruncationNotice("", &providers.LLMResponse{FinishReason: "length"}); got != "" {
+		t.Errorf("empty content must stay empty (F5 owns it), got %q", got)
+	}
+	if got := withTruncationNotice("done", &providers.LLMResponse{FinishReason: "stop"}); got != "done" {
+		t.Errorf("a stop response must be unchanged, got %q", got)
+	}
+	if got := withTruncationNotice("done", nil); got != "done" {
+		t.Errorf("a nil response must be unchanged, got %q", got)
+	}
+	got := withTruncationNotice("half", &providers.LLMResponse{FinishReason: "length"})
+	if !strings.HasPrefix(got, "half") || !strings.HasSuffix(got, TruncatedResponseNotice) {
+		t.Errorf("truncated text must keep the content and gain the notice, got %q", got)
+	}
+	for _, fr := range []string{"length", "truncated", "max_tokens"} {
+		if got := withTruncationNotice("x", &providers.LLMResponse{FinishReason: fr}); !strings.HasSuffix(got, TruncatedResponseNotice) {
+			t.Errorf("finish_reason %q must append the notice, got %q", fr, got)
+		}
+	}
+}
+
+// G2 (E2E) - a turn whose direct answer was cut off mid-way delivers the
+// partial text WITH the notice appended. This drives the real turn loop,
+// so it proves the wiring in pipeline_llm.go, not just the helper.
+func TestTruncatedRecovery_TextPresentGetsNotice(t *testing.T) {
+	const partial = "Here is the first half of the answer"
+	provider := &truncatedWithTextProvider{content: partial}
+	al, agent, cleanup := newTurnCoordTestLoop(t, provider)
+	defer cleanup()
+	agent.Workspace = t.TempDir()
+	pipeline := NewPipeline(al)
+	ts := newTurnState(agent, makeTestProcessOpts("sk_v1_trunc_text"), turnEventScope{
+		turnID:  "turn-truncated-text",
+		context: newTurnContext(nil, nil, nil),
+	})
+	ts.channel = "cli"
+	ts.chatID = "test-chat"
+
+	result, err := al.runTurn(context.Background(), ts, pipeline)
+	if err != nil {
+		t.Fatalf("runTurn: %v", err)
+	}
+	if !strings.Contains(result.finalContent, partial) {
+		t.Errorf("the partial text must be preserved, got %q", result.finalContent)
+	}
+	if !strings.HasSuffix(result.finalContent, TruncatedResponseNotice) {
+		t.Errorf("the cut-off answer must carry the truncation notice, got %q", result.finalContent)
+	}
+}

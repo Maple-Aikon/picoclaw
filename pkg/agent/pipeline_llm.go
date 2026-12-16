@@ -982,6 +982,13 @@ func (p *Pipeline) proceedPastLLM(
 			return ControlContinue, nil
 		}
 
+		// G2: the F5 branch above only catches a truncated response whose
+		// content is EMPTY (TextEmpty). A response the provider cut off
+		// mid-way while STILL carrying text fell through to here and
+		// reached the user verbatim with no warning. Name the truncation
+		// on the final answer instead of letting the cut-off pass silently.
+		responseContent = withTruncationNotice(responseContent, exec.response)
+
 		exec.finalContent = responseContent
 		logger.InfoCF("agent", "LLM response without tool calls (direct answer)",
 			map[string]any{
@@ -1509,6 +1516,11 @@ func publishTextOnlyBeforeRecovery(ctx context.Context, ts *turnState, exec *tur
 		return
 	}
 	text := exec.response.Content
+	// G2: the text-only recovery path is the OTHER user-visible surface
+	// for a truncated response that still carries text (F5 only owns the
+	// empty case). Name the cut-off here too, before the 💬 header is
+	// prepended, so the notice sits at the end of the spoken text.
+	text = withTruncationNotice(text, exec.response)
 	if header := iterContextHeader(ts, ts.currentGoalPhase(), iconTextOnly); header != "" {
 		text = header + "\n\n" + text
 	}
