@@ -65,11 +65,20 @@ func TestPhaseStuckFallbackMessage_TurnAfterUsesPersistedCount(t *testing.T) {
 	}
 }
 
+// mustReadGoal reads the goal for a session, falling back to the archive
+// dir when the active file is gone.
+//
+// G1: the aborted goal file is MOVED to memory/goal/archive/ (Write →
+// Archive, same as complete_goal), so ReadAny is the correct reader for
+// every call site that runs AFTER a finalize.
 func mustReadGoal(t *testing.T, st *goal.Store, sessionKey string) *goal.Goal {
 	t.Helper()
-	g, err := st.Read(sessionKey)
+	g, err := st.ReadAny(sessionKey)
 	if err != nil {
 		t.Fatalf("read goal: %v", err)
+	}
+	if g == nil {
+		t.Fatalf("read goal: no goal found in active dir or archive for %q", sessionKey)
 	}
 	return g
 }
@@ -172,9 +181,12 @@ func TestGoalStuckAttemptCount_RoundTripLegacyParseAndWrapper(t *testing.T) {
 	if err2 := ts.finalizeGoalOnTurnEnd(GoalAbortReasonBexhausted + ":test"); err2 != nil {
 		t.Fatalf("finalize: %v", err2)
 	}
-	disk, err := st.Read(sessionKey)
+	disk, err := st.ReadAny(sessionKey)
 	if err != nil {
 		t.Fatalf("read archived goal: %v", err)
+	}
+	if disk == nil {
+		t.Fatalf("read archived goal: no goal found in active dir or archive")
 	}
 	if disk.Status != goal.StatusAborted {
 		t.Fatalf("wrapper: status = %q, want aborted", disk.Status)

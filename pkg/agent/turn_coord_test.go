@@ -1315,8 +1315,14 @@ func TestBoundedRetryExhausted_Hook3ArchivesGoal(t *testing.T) {
 	}
 
 	// Re-read and verify archive metadata.
+	//
+	// G1: the aborted goal file is MOVED to memory/goal/archive/ (Write →
+	// Archive, same as complete_goal), so ReadAny is the correct reader.
 	store := goal.NewStore(ws)
-	g, _ := store.Read(sessionKey)
+	g, _ := store.ReadAny(sessionKey)
+	if g == nil {
+		t.Fatalf("no goal found in active dir or archive after finalize")
+	}
 	if g.Status != goal.StatusAborted {
 		t.Fatalf("status = %q, want aborted", g.Status)
 	}
@@ -1377,8 +1383,14 @@ func TestHook2_ThreeConcurrentPanics_AllArchiveGoal(t *testing.T) {
 
 	// After all 3 panic+archive cycles, exactly 1 archive should be visible
 	// (idempotent: 2nd and 3rd are no-ops).
+	//
+	// G1: the aborted goal file is MOVED to memory/goal/archive/ (Write →
+	// Archive, same as complete_goal), so ReadAny is the correct reader.
 	store := goal.NewStore(ws)
-	g, _ := store.Read(sessionKey)
+	g, _ := store.ReadAny(sessionKey)
+	if g == nil {
+		t.Fatalf("no goal found in active dir or archive after the panic cycles")
+	}
 	if g.Status != goal.StatusAborted {
 		t.Fatalf("status = %q, want aborted", g.Status)
 	}

@@ -303,7 +303,9 @@ func TestTruncatedRecovery_NoFinishReasonKeepsOldBehaviour(t *testing.T) {
 
 // ---------------------------------------------------------------------------
 // T6c - the exhausted branch archives the goal for the right reason and
-// the file stays at the ACTIVE path (it is not moved to memory/goal/archive).
+// the file is MOVED to memory/goal/archive/ (G1: the aborted goal file
+// must leave the active path, otherwise the next set_goal on the same
+// session key overwrites the abort trace).
 // ---------------------------------------------------------------------------
 func TestTruncatedRecovery_ExhaustedArchivesGoalWithRealReason(t *testing.T) {
 	shortenRecoveryBackoffs(t)
@@ -322,15 +324,27 @@ func TestTruncatedRecovery_ExhaustedArchivesGoalWithRealReason(t *testing.T) {
 	store := goal.NewStore(ws)
 	activePath := store.GoalPath("sk_v1_trunc")
 
-	// (a) the goal file exists at the ACTIVE path.
-	data, err := os.ReadFile(activePath)
+	// (a) G1: the goal file is MOVED to memory/goal/archive/ — the active
+	// path must be gone, otherwise the next set_goal on the same session
+	// key overwrites the abort trace (the G1 bug).
+	if _, err := os.Stat(activePath); err == nil {
+		t.Fatalf("the goal file must NOT stay at the active path %s (G1: it is moved to the archive dir)", activePath)
+	}
+	archiveMatches, err := filepath.Glob(filepath.Join(ws, "memory", "goal", "archive", "sk_v1_trunc-*.md"))
 	if err != nil {
-		t.Fatalf("goal file must exist at the active path %s: %v", activePath, err)
+		t.Fatalf("glob archived goal file: %v", err)
+	}
+	if len(archiveMatches) != 1 {
+		t.Fatalf("expected 1 archived goal file, got %d", len(archiveMatches))
 	}
 
 	// (b) + (c): the frontmatter carries status: aborted and the real
 	// abort reason.
-	g, err := goal.Parse(activePath, data)
+	data, err := os.ReadFile(archiveMatches[0])
+	if err != nil {
+		t.Fatalf("read archived goal file: %v", err)
+	}
+	g, err := goal.Parse(archiveMatches[0], data)
 	if err != nil {
 		t.Fatalf("parse goal file: %v", err)
 	}
@@ -344,15 +358,21 @@ func TestTruncatedRecovery_ExhaustedArchivesGoalWithRealReason(t *testing.T) {
 		t.Errorf("abort_reason literal = %q, want %q", g.AbortReason, "bexhausted:truncated_response")
 	}
 
-	// (d) the file must NOT have been moved into memory/goal/archive/.
+	// (d) G1: the file MUST have been moved into memory/goal/archive/ —
+	// that is the whole point of the fix (the abort trace must survive
+	// the next set_goal on the same session key).
 	entries, err := os.ReadDir(filepath.Join(ws, "memory", "goal", "archive"))
 	if err != nil {
 		t.Fatalf("read archive dir: %v", err)
 	}
+	found := false
 	for _, e := range entries {
 		if strings.HasPrefix(e.Name(), "sk_v1_trunc") {
-			t.Errorf("the goal file must NOT be moved into memory/goal/archive/ (found %s)", e.Name())
+			found = true
 		}
+	}
+	if !found {
+		t.Errorf("the goal file must be moved into memory/goal/archive/ (G1)")
 	}
 	// The goal must not be finalized by complete_goal - this is an abort.
 	if ts.goalFinalized {
@@ -388,12 +408,21 @@ func TestTruncatedRecovery_HardStepBumpsIterationAndKeepsGoal(t *testing.T) {
 	}
 	// The goal was archived at the END of the turn (exhausted), and the
 	// archive reason proves the exhausted branch was the one that acted.
-	store := goal.NewStore(ws)
-	data, err := os.ReadFile(store.GoalPath("sk_v1_trunc"))
+	//
+	// G1: the aborted goal file is MOVED to memory/goal/archive/, so the
+	// active path is gone — read the archived file instead.
+	archiveMatches, err := filepath.Glob(filepath.Join(ws, "memory", "goal", "archive", "sk_v1_trunc-*.md"))
 	if err != nil {
-		t.Fatalf("goal file must exist at the active path: %v", err)
+		t.Fatalf("glob archived goal file: %v", err)
 	}
-	g, err := goal.Parse(store.GoalPath("sk_v1_trunc"), data)
+	if len(archiveMatches) != 1 {
+		t.Fatalf("expected 1 archived goal file, got %d", len(archiveMatches))
+	}
+	data, err := os.ReadFile(archiveMatches[0])
+	if err != nil {
+		t.Fatalf("read archived goal file: %v", err)
+	}
+	g, err := goal.Parse(archiveMatches[0], data)
 	if err != nil {
 		t.Fatalf("parse goal file: %v", err)
 	}

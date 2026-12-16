@@ -162,9 +162,15 @@ func TestFinalizePhaseStuckArchive_Open_DoesNotStampStuckAttemptCount(t *testing
 		// caller does. Nothing to assert here — keep for symmetry.
 	}
 
-	onDisk, err := st.Read(sessionKey)
+	// G1: the aborted goal file is MOVED to memory/goal/archive/ (Write →
+	// Archive, same as complete_goal), so ReadAny is the correct reader
+	// and the raw file lives in the archive sub-directory.
+	onDisk, err := st.ReadAny(sessionKey)
 	if err != nil {
 		t.Fatalf("read archived goal: %v", err)
+	}
+	if onDisk == nil {
+		t.Fatalf("read archived goal: no goal found in active dir or archive")
 	}
 	if onDisk.Status != goal.StatusAborted {
 		t.Fatalf("status = %s, want aborted", onDisk.Status)
@@ -180,7 +186,17 @@ func TestFinalizePhaseStuckArchive_Open_DoesNotStampStuckAttemptCount(t *testing
 		t.Fatalf("StuckAttemptCount = %d, want 0 (no stuck bucket at Open)", onDisk.StuckAttemptCount)
 	}
 
-	raw, err := os.ReadFile(filepath.Join(ws, "memory", "goal", sessionKey+".md"))
+	// G1: the aborted goal file is MOVED to memory/goal/archive/ and the
+	// archive name carries a timestamp + pid suffix, so glob the archive
+	// dir instead of the active path.
+	rawMatches, err := filepath.Glob(filepath.Join(ws, "memory", "goal", "archive", sessionKey+"-*.md"))
+	if err != nil {
+		t.Fatalf("glob archived goal file: %v", err)
+	}
+	if len(rawMatches) != 1 {
+		t.Fatalf("expected 1 archived goal file, got %d", len(rawMatches))
+	}
+	raw, err := os.ReadFile(rawMatches[0])
 	if err != nil {
 		t.Fatalf("read raw goal file: %v", err)
 	}

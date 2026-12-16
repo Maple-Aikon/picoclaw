@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"errors"
 	"log"
 	"time"
 
@@ -164,6 +165,56 @@ func (ts *turnState) finalizeGoalOnTurnEndWithCount(reason string, count int) (G
 		return GoalArchiveOutcomeFailed, err
 	}
 
+	// G1: move the aborted goal file into the archive directory, exactly
+	// like complete_goal does (goal/tools.go: Write → Archive).
+	//
+	// Why this matters: Store.Write OVERWRITES memory/goal/<session>.md.
+	// Without the Archive step the aborted file stays in the active dir,
+	// and the next set_goal on the same session key overwrites it with a
+	// brand-new Goal — taking abort_reason, aborted_at and the whole
+	// progress log with it. The aborted goal is never re-archived later
+	// either: archiveStaleGoalOnTurnStart only sweeps goals whose status
+	// is still "active" (turn_state_finalize.go), so an aborted goal
+	// would sit in the active dir forever.
+	//
+	// An Archive failure does NOT undo the Write: the abort metadata is
+	// already on disk at the active path. We report "failed" because the
+	// goal file is NOT in the archive dir, so we must not tell the user
+	// it was archived.
+	//
+	// ErrNotFound is the ONE exception: Store.Archive returns it when the
+	// source file has already been moved (Store.Archive's own doc says it
+	// is "idempotent at the file-system level" — a parallel archive call
+	// from another turn-exit hook moved it first). Two hooks can fire in
+	// the same turn (Hook 2 runTurn panic + Hook 3 BoundedRetry
+	// OnExhausted), and both can pass the StatusActive guard before either
+	// writes. In that race the goal IS in the archive dir — reporting
+	// "failed" would be a lie, and returning an error would make the
+	// caller log a spurious warning.
+	if err := store.Archive(sessionKey); err != nil {
+		if errors.Is(err, goal.ErrNotFound) {
+			// Already archived by a concurrent hook — the goal is in the
+			// archive dir, which is exactly what we wanted.
+			logger.InfoCF("agent", "finalizeGoalOnTurnEnd: already archived by a concurrent hook",
+				map[string]any{
+					"session": sessionKey,
+					"name":    g.Name,
+					"reason":  reason,
+				})
+			ts.recordGoalArchiveOutcome(GoalArchiveOutcomeArchived)
+			return GoalArchiveOutcomeArchived, nil
+		}
+		logger.WarnCF("agent", "finalizeGoalOnTurnEnd: archive failed",
+			map[string]any{
+				"session": sessionKey,
+				"name":    g.Name,
+				"reason":  reason,
+				"error":   err.Error(),
+			})
+		ts.recordGoalArchiveOutcome(GoalArchiveOutcomeFailed)
+		return GoalArchiveOutcomeFailed, err
+	}
+
 	logger.InfoCF("agent", "Goal aborted by finalizeGoalOnTurnEnd",
 		map[string]any{
 			"agent_id":   ts.agent.ID,
@@ -171,6 +222,7 @@ func (ts *turnState) finalizeGoalOnTurnEndWithCount(reason string, count int) (G
 			"name":       g.Name,
 			"reason":     reason,
 			"aborted_at": now.Format(time.RFC3339),
+			"archived":   true,
 		})
 	ts.recordGoalArchiveOutcome(GoalArchiveOutcomeArchived)
 	return GoalArchiveOutcomeArchived, nil
