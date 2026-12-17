@@ -1583,8 +1583,25 @@ func (p *Pipeline) handleGoalRecovery(
 	ts.toolExecRecoveryAttempts = nil
 
 	decision, err := BoundedRetry(ctx, RetryConfig{
-		Name:        "goal_recovery",
-		MaxAttempts: 3,
+		Name: "goal_recovery",
+		// G3 (2026-12-17): 4 attempts, not 3.
+		//
+		// The goal-recovery ladder gives the model 3 retries (soft, soft,
+		// hard) and archives the goal on the NEXT event. Each retry is one
+		// extra provider call, so 3 retries + 1 archive event = 4 calls.
+		//
+		// Pre-G3 this was 3, and it WORKED only because the double-count
+		// reached the cap one evaluation early: the counter hit
+		// EmptyResponseRecoveryCap=3 after 3 evaluations instead of 4.
+		// With the honest counter (one increment per real event) the
+		// archive branch was never reached inside the loop: the retry
+		// budget ran out instead, which archives with the GENERIC reason
+		// and returns ControlContinue (the turn then ends with the
+		// "max_tool_iterations" message instead of the accurate fallback).
+		//
+		// With MaxAttempts=4 the ladder is honest end to end: 3 hints to
+		// the model (soft, soft, hard), then the archive event.
+		MaxAttempts: 4,
 		RetryDelays: recoveryBackoffDelays, // Phase 12.55 Q4: 3s/6s/10s
 		OnRetry: func(rc RetryContext, _ string) {
 			logger.InfoCF("agent", "Goal recovery retry (same iteration)", map[string]any{
@@ -1687,23 +1704,43 @@ func (p *Pipeline) handleGoalRecovery(
 		}
 
 		// Evaluate recovery triggers on the (possibly fresh) response.
-		evalCtx := RecoveryContext{
-			Phase:     string(ts.currentGoalPhase()),
-			Iteration: iteration,
-			// Phase 12.54: TextEmpty = Content=="" only (reasoning is never
-			// treated as speech).
-			TextEmpty:             exec.response.Content == "",
-			HasToolCalls:          false,
-			MaxIterations:         ts.iterationCap,
-			ToolKnowledgeRegistry: ts.agent.Tools,
-			// F5: same finish_reason plumbing as the main path, plus the
-			// PostCompleteGoalReport flag the main path already passes —
-			// without it the two paths disagree about the final-report
-			// iteration (the truncated branch guards on it).
-			PostCompleteGoalReport: ts.postCompleteGoalReportSent,
-			FinishReason:           finishReasonOf(exec.response),
+		//
+		// G3 (2026-12-17): at attempt 0 the response was ALREADY evaluated
+		// by the caller (CallLLM main path, pipeline_llm.go:925), which
+		// incremented the recovery counters. Evaluating the SAME response
+		// a second time double-counted ONE event as TWO, so the ladder
+		// burned its budget one step early (TruncatedResponseTurnCap=4
+		// was reached after 3 real events).
+		//
+		// At attempt 0 the response is the caller's response, so reuse the
+		// caller's action/msg instead of re-evaluating. Only attempt > 0
+		// has a NEW response (RecallLLM) that must be evaluated.
+		var nextAction RecoveryAction
+		var nextMsg string
+		if rc.Attempt > 0 {
+			evalCtx := RecoveryContext{
+				Phase:     string(ts.currentGoalPhase()),
+				Iteration: iteration,
+				// Phase 12.54: TextEmpty = Content=="" only (reasoning is never
+				// treated as speech).
+				TextEmpty:             exec.response.Content == "",
+				HasToolCalls:          false,
+				MaxIterations:         ts.iterationCap,
+				ToolKnowledgeRegistry: ts.agent.Tools,
+				// F5: same finish_reason plumbing as the main path, plus the
+				// PostCompleteGoalReport flag the main path already passes —
+				// without it the two paths disagree about the final-report
+				// iteration (the truncated branch guards on it).
+				PostCompleteGoalReport: ts.postCompleteGoalReportSent,
+				FinishReason:           finishReasonOf(exec.response),
+			}
+			nextAction, nextMsg = evaluateRecovery(ts, evalCtx)
+		} else {
+			// Attempt 0: the caller already evaluated this response and
+			// already incremented the counters. Reuse its verdict.
+			nextAction = action
+			nextMsg = msg
 		}
-		nextAction, nextMsg := evaluateRecovery(ts, evalCtx)
 
 		switch nextAction {
 		case RecoveryNone:

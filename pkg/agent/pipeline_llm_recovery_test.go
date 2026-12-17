@@ -174,6 +174,13 @@ func TestHandleGoalRecovery_Exhausted_ArchivesGoal(t *testing.T) {
 			{Content: "", FinishReason: "stop"},
 			{Content: "", FinishReason: "stop"},
 			{Content: "", FinishReason: "stop"},
+			// G3 (2026-12-17): a FOURTH empty response. The empty ladder is
+			// soft -> soft -> hard -> archive, so the archive is the 4th
+			// real event. Pre-G3 the double-count reached the cap one
+			// evaluation early, so 3 responses were enough - but the model
+			// then got only 2 hints instead of the specified 3, and the
+			// counter no longer matched the number of real events.
+			{Content: "", FinishReason: "stop"},
 		},
 	}
 	al, agent, cleanup := newTurnCoordTestLoop(t, provider)

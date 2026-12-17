@@ -66,9 +66,9 @@ func TestPhase12_54_SetReasoningOnly_FiresEmptyRecovery_NoPromote(t *testing.T) 
 		t.Fatalf("processMessage() response = %q, want DefaultResponse %q (reasoning-only must NOT be the reply)",
 			response, defaultResponse)
 	}
-	if provider.calls != 3 {
+	if provider.calls != 4 {
 		t.Fatalf(
-			"provider calls = %d, want 3 (1 initial + 2 same-iter RecallLLM retries; cap=3 evaluations on attempt 0..2 then archive)",
+			"provider calls = %d, want 4 (G3: 1 initial + 3 same-iter RecallLLM retries; the empty ladder gives the model 3 hints - soft, soft, hard - and archives on the 4th real event. Pre-G3 the double-count reached the cap one evaluation early, so the model saw only 2 hints)",
 			provider.calls,
 		)
 	}
@@ -137,9 +137,9 @@ func TestPhase12_54_OpenReasoningOnly_SameIterRetryThenArchive(t *testing.T) {
 	if ts.emptyResponseRecoveryCount != 3 {
 		t.Fatalf("emptyResponseRecoveryCount = %d, want 3", ts.emptyResponseRecoveryCount)
 	}
-	if provider.calls != 3 {
+	if provider.calls != 4 {
 		t.Fatalf(
-			"provider calls = %d, want 3 (1 initial + 2 same-iter RecallLLM retries; cap=3 evaluations then archive)",
+			"provider calls = %d, want 4 (G3: 1 initial + 3 same-iter RecallLLM retries; the empty ladder gives the model 3 hints - soft, soft, hard - and archives on the 4th real event. Pre-G3 the double-count reached the cap one evaluation early, so the model saw only 2 hints)",
 			provider.calls,
 		)
 	}

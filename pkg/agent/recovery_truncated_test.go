@@ -397,12 +397,16 @@ func TestTruncatedRecovery_HardStepBumpsIterationAndKeepsGoal(t *testing.T) {
 		t.Fatalf("runTurn: %v", err)
 	}
 
+	// G3 (2026-12-17): one truncated response advances the counter by
+	// exactly 1, so the ladder is soft -> soft -> hard -> exhausted across
+	// FOUR real provider calls (pre-fix the double-count collapsed it into
+	// three). The hard message therefore lands on wires[3], not wires[2].
 	wires := provider.wires()
-	if len(wires) < 3 {
-		t.Fatalf("expected at least 3 provider calls (the hard step must bump the iteration), got %d", len(wires))
+	if len(wires) < 4 {
+		t.Fatalf("expected at least 4 provider calls (one per ladder event), got %d", len(wires))
 	}
 	// The message carried into the NEXT iteration must be the HARD variant.
-	carried := wireContent(wires[2])
+	carried := wireContent(wires[3])
 	if !strings.Contains(carried, TruncatedResponseHardMessage) {
 		t.Errorf("the hard message must be carried into the next iteration, got %q", carried)
 	}
